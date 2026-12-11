@@ -22,74 +22,90 @@
 
 **环境要求**：[Go](https://go.dev/dl/) ≥ 1.27（`go.mod` 与 mygo 的要求一致）、任意现代浏览器。无需 CGO、无需 GPU、无需窗口系统——Windows / macOS / Linux 均可直接跑。
 
-### 1. 克隆并启动
+### 用在真实项目中：mygo-preview 工具（推荐）
+
+把这个仓库编译成一个 exe，指向**任何** mygo 原生 UI 项目，立刻获得浏览器实时预览：
 
 ```bash
+# 一次性：编译工具
 git clone https://github.com/lishuangquan1987/mygo-hotreload
 cd mygo-hotreload
+go build -o mygo-preview.exe ./cmd/mygo-preview
 
-# 方式 A：半热重载演示（端口 5190）
+# 日常：在你的 mygo 项目根目录（或任意路径传入项目目录）
+mygo-preview.exe E:\path\to\your-mygo-app
+# 浏览器自动打开 http://127.0.0.1:5180
+```
+
+工具会自动完成：
+
+1. **扫描视图函数**——在项目里找"无参数、构建 `ui.*` 元素"的导出函数（也可 `-view AppView` 指定）；
+2. **生成 `mygopreview/main.go`**——约 20 行的桥接文件，import 你的视图包和预览宿主运行时（hostlib 会自动 vendor 到 `mygopreview/hostlib`，不污染你的源码）；
+3. **编译并启动宿主**，浏览器实时预览；
+4. **保存 `.go` 文件** → 自动重编译并重启（约 1–2s）；**编译失败** → 错误推送到浏览器顶部横幅，**上一个成功的界面继续显示**，不会白屏；
+5. **保存 `theme.json`**（`-theme` 可指定）→ 宿主进程内热重建（约 4ms），**状态不丢、不重编译**。
+
+你的项目只需要满足两个约定（都是 mygo 的最佳实践）：
+
+- 视图函数放在**非 main 包**（如 `ui/app.go`），无参数；
+- 持久状态（`ui.Signal` 等）用**包级变量**；`Textf` 直接传 Signal 本身而不是 `.Get()`；界面需要跟随信号变化的地方用绑定或 `ui.DynamicOn`。
+
+完整交互（点击/拖动/滚轮/键盘/主题切换/窗口尺寸）见下文"预览器"一节。常用参数：
+
+```bash
+mygo-preview.exe -view AppView -addr :9000 -theme mytheme.json ./your-app
+mygo-preview.exe -open=false ...   # 不自动开浏览器
+```
+
+### Demo 模式（体验机制）
+
+仓库自带的两个演示程序，用于体验"半热重载"机制本身：
+
+```bash
+# 半热重载演示：浏览器打开 http://127.0.0.1:5190
 go run ./cmd/hotreload
 
-# 方式 B：UI 预览器（端口 5180）
+# 自检：验证"重载后状态还在"，无需浏览器
+go run ./cmd/hotreload -selftest
+
+# 预览器演示（内置示例设置页）：浏览器打开 http://127.0.0.1:5180
 go run ./cmd/preview
 ```
 
-两条命令各自独立，选一条跑即可；也可以同时开两个终端都跑。启动后按提示在浏览器打开对应地址（`http://127.0.0.1:5190` / `http://127.0.0.1:5180`）。
+**hotreload 演示玩法**：点画面里的 `+` 三次 → 计数变 3；编辑根目录 `theme.json` 的 `scale` / `gap` / `title` → **保存即自动重载**（或按 `r` 手动）；计数还是 3，样式已变。把 JSON 写坏试试：错误会显示在画面下方的红色框里，修正后自动恢复。
 
-### 2. 玩转半热重载（cmd/hotreload）
+**preview 演示玩法**：页面中央是真实渲染的 mygo 原生 UI（设置页），点侧边栏切页、拖滑块、点色块、用键盘操作；顶部工具条切窗口尺寸（桌面/手机/平板）、明暗主题、1×/2× 渲染倍率。
 
-打开 `http://127.0.0.1:5190` 后：
+### 把预览接进你自己的代码（手工方式）
 
-1. 点画面里的 `+` 三次，计数变成 3；
-2. 用任意编辑器打开仓库根目录的 `theme.json`，改 `scale`（字号倍率）/ `gap`（间距）/ `title`（文案）；
-3. **保存即可**——100ms 内界面自动刷新，什么键都不用按；
-4. 也可以在页面上按 `r`（或点 Reload 按钮）手动重载；
-5. 观察：**计数还是 3**（状态由宿主持有，重载不丢），样式已经变了。页面底部显示重载耗时与统计。
+不想用工具生成？把 `hostlib` 加进你的项目，一行代码启动预览：
 
-把 JSON 写坏试试（比如删个逗号）：错误会显示在画面下方的红色框里，修正保存后自动恢复——不会静默失败。
+```go
+import host "github.com/lishuangquan1987/mygo-hotreload/hostlib"
 
-不想开浏览器？跑自检验证核心机制：
-
-```bash
-go run ./cmd/hotreload -selftest
-# 输出 before/after 的界面文本与重载耗时，count 3 → 3 即状态保留
+func main() {
+	// 正常的窗口应用入口保留不动；预览走单独的 wrapper
+}
 ```
 
-### 3. 玩转 UI 预览器（cmd/preview）
-
-打开 `http://127.0.0.1:5180` 后，页面中央是一张真实渲染的 mygo 原生 UI（设置页样式），可以直接交互：
-
-| 操作 | 效果 |
-|---|---|
-| 点击 / 拖动 / 滚轮 | 点侧边栏切页、拖 TEXT SIZE 滑块、点色块换主题色 |
-| 键盘 | 输入字符、方向键、Enter/Esc/Tab、Home/End/PageUp/PageDown、F1–F12、Ctrl/Shift/Alt 组合 |
-| 顶部工具条 | 切窗口尺寸（桌面/宽屏/手机/平板）、明暗主题、1×/2× 渲染倍率 |
-
-顶部 `meta` 区域实时显示每帧耗时（frame / raster / png）。鼠标形状与真窗口一致（服务端把 `Tester.Cursor()` 映射成 CSS cursor）。
-
-### 常用参数
-
-```bash
-go run ./cmd/hotreload -addr :8080          # 改监听地址
-go run ./cmd/hotreload -no-watch            # 关闭 theme.json 自动监听，只按 r
-go run ./cmd/hotreload -selftest            # 无浏览器自检后退出
-go run ./cmd/preview -addr :9000            # 改监听地址
-go run ./cmd/preview -w 1280 -h 800         # 初始窗口尺寸（DIP）
+```go
+// mygopreview/main.go —— 工具生成的就是这个
+host.Serve(host.Options{
+	View:      ui.AppView,      // 你的视图函数
+	Width:     900, Height: 620,
+	Addr:      "127.0.0.1:5180",
+	ThemeFile: "theme.json",    // 热重载的样式文件
+	OnReload:  ui.LoadTheme,    // 每次重载前重读外部数据
+})
 ```
-
-### 把它接到你自己的 mygo 项目
-
-两个 `cmd` 都是模板：把 `cmd/hotreload/main.go` 里的 `build()` 函数换成你应用的视图，`store` 换成你的状态结构体，`theme` 换成你想热替换的字段——其余（HTTP 服务、文件监听、重载循环）原样复用。要点只有两条：
-
-1. 状态（Signal、控件状态）放**包级变量**，不要在 view 里创建；
-2. 想让界面跟随信号变化，用绑定（`Textf` / `Style` 函数形式）或 `ui.DynamicOn`，视图体里的普通 `Get()` 不会触发重建。
 
 ## 仓库里有什么
 
 ```
-cmd/hotreload/     半热重载宿主：常驻 store + 可重建视图 + r 键
-cmd/preview/       UI 预览器原型：ui.Tester 光栅 → PNG 流 → 浏览器交互
+cmd/mygo-preview/  预览工具 exe：扫描视图 → 生成 wrapper → 编译运行 → 源码变更自动重编译
+hostlib/           可嵌入的预览宿主运行时（ui.Tester 光栅 → PNG 流 → 浏览器交互）
+cmd/hotreload/     半热重载演示：常驻 store + 可重建视图 + r 键 + theme 监听
+cmd/preview/       预览器演示：内置设置页示例
 docs/analysis.html 源码级性能分析报告（含全部实测方法）
 docs/mygo-dev-fast.patch  3 处改动、15 行的加速补丁，已编译验证
 theme.json         可热替换的样式数据
