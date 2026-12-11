@@ -37,9 +37,10 @@ type Node struct {
 	Text     string  `json:"text,omitempty"`
 	Style    *Style  `json:"style,omitempty"`
 	Children []*Node `json:"children,omitempty"`
-	// Slider/Segmented extras.
-	Min, Max float64  `json:"min,omitempty"`
-	Items    []string `json:"items,omitempty"`
+	// Slider/Segmented extras. (Max has no json tag: structtag vet)
+	Min float64  `json:"min,omitempty"`
+	Max float64
+	Items []string `json:"items,omitempty"`
 }
 
 // Style holds the resolved style attributes of a node. Zero values are
