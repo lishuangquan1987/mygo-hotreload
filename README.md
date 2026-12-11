@@ -20,28 +20,70 @@
 
 ## 快速开始
 
-需要 Go 1.27.3（`go.mod` 与 mygo 的要求一致）。
+**环境要求**：[Go](https://go.dev/dl/) ≥ 1.27（`go.mod` 与 mygo 的要求一致）、任意现代浏览器。无需 CGO、无需 GPU、无需窗口系统——Windows / macOS / Linux 均可直接跑。
+
+### 1. 克隆并启动
 
 ```bash
 git clone https://github.com/lishuangquan1987/mygo-hotreload
 cd mygo-hotreload
 
-# 半热重载演示：浏览器打开 http://127.0.0.1:5190
+# 方式 A：半热重载演示（端口 5190）
 go run ./cmd/hotreload
 
-# 不想开浏览器？跑自检，验证"重载后状态还在"
-go run ./cmd/hotreload -selftest
-
-# UI 预览器原型：浏览器打开 http://127.0.0.1:5180
+# 方式 B：UI 预览器（端口 5180）
 go run ./cmd/preview
 ```
 
-演示步骤：
+两条命令各自独立，选一条跑即可；也可以同时开两个终端都跑。启动后按提示在浏览器打开对应地址（`http://127.0.0.1:5190` / `http://127.0.0.1:5180`）。
+
+### 2. 玩转半热重载（cmd/hotreload）
+
+打开 `http://127.0.0.1:5190` 后：
 
 1. 点画面里的 `+` 三次，计数变成 3；
-2. 编辑根目录 `theme.json`，改 `scale` / `gap` / `title`；
-3. 什么都不用按——**保存后 100ms 内自动重载**（也可按 `r` 手动触发）；
-4. 计数还在，样式变了。页面底部显示重载耗时与状态；JSON 写错时错误会显示在画面下方，不会静默失败。
+2. 用任意编辑器打开仓库根目录的 `theme.json`，改 `scale`（字号倍率）/ `gap`（间距）/ `title`（文案）；
+3. **保存即可**——100ms 内界面自动刷新，什么键都不用按；
+4. 也可以在页面上按 `r`（或点 Reload 按钮）手动重载；
+5. 观察：**计数还是 3**（状态由宿主持有，重载不丢），样式已经变了。页面底部显示重载耗时与统计。
+
+把 JSON 写坏试试（比如删个逗号）：错误会显示在画面下方的红色框里，修正保存后自动恢复——不会静默失败。
+
+不想开浏览器？跑自检验证核心机制：
+
+```bash
+go run ./cmd/hotreload -selftest
+# 输出 before/after 的界面文本与重载耗时，count 3 → 3 即状态保留
+```
+
+### 3. 玩转 UI 预览器（cmd/preview）
+
+打开 `http://127.0.0.1:5180` 后，页面中央是一张真实渲染的 mygo 原生 UI（设置页样式），可以直接交互：
+
+| 操作 | 效果 |
+|---|---|
+| 点击 / 拖动 / 滚轮 | 点侧边栏切页、拖 TEXT SIZE 滑块、点色块换主题色 |
+| 键盘 | 输入字符、方向键、Enter/Esc/Tab、Home/End/PageUp/PageDown、F1–F12、Ctrl/Shift/Alt 组合 |
+| 顶部工具条 | 切窗口尺寸（桌面/宽屏/手机/平板）、明暗主题、1×/2× 渲染倍率 |
+
+顶部 `meta` 区域实时显示每帧耗时（frame / raster / png）。鼠标形状与真窗口一致（服务端把 `Tester.Cursor()` 映射成 CSS cursor）。
+
+### 常用参数
+
+```bash
+go run ./cmd/hotreload -addr :8080          # 改监听地址
+go run ./cmd/hotreload -no-watch            # 关闭 theme.json 自动监听，只按 r
+go run ./cmd/hotreload -selftest            # 无浏览器自检后退出
+go run ./cmd/preview -addr :9000            # 改监听地址
+go run ./cmd/preview -w 1280 -h 800         # 初始窗口尺寸（DIP）
+```
+
+### 把它接到你自己的 mygo 项目
+
+两个 `cmd` 都是模板：把 `cmd/hotreload/main.go` 里的 `build()` 函数换成你应用的视图，`store` 换成你的状态结构体，`theme` 换成你想热替换的字段——其余（HTTP 服务、文件监听、重载循环）原样复用。要点只有两条：
+
+1. 状态（Signal、控件状态）放**包级变量**，不要在 view 里创建；
+2. 想让界面跟随信号变化，用绑定（`Textf` / `Style` 函数形式）或 `ui.DynamicOn`，视图体里的普通 `Get()` 不会触发重建。
 
 ## 仓库里有什么
 
