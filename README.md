@@ -40,8 +40,8 @@ go run ./cmd/preview
 
 1. 点画面里的 `+` 三次，计数变成 3；
 2. 编辑根目录 `theme.json`，改 `scale` / `gap` / `title`；
-3. 按 `r`；
-4. 计数还在，样式变了。页面底部会显示这次重载的真实耗时。
+3. 什么都不用按——**保存后 100ms 内自动重载**（也可按 `r` 手动触发）；
+4. 计数还在，样式变了。页面底部显示重载耗时与状态；JSON 写错时错误会显示在画面下方，不会静默失败。
 
 ## 仓库里有什么
 
@@ -113,6 +113,13 @@ func reload() {
 | CPU 光栅 2×（1800×1240） | 8.7 ms |
 | PNG 编码 2× | 32 ms（唯一瓶颈） |
 | 输入事件 → scene 更新 | 0.12–0.23 ms |
+
+输入映射覆盖：鼠标点击、**按下-拖动-抬起**（滑块可拖）、滚轮、hover（服务端把 `Tester.Cursor()` 映射成 CSS cursor，鼠标形状与真窗口一致）；键盘覆盖可打印字符、方向键、Enter/Esc/Tab、Home/End/PageUp/PageDown、F1–F12、以及 Ctrl/Shift/Alt 修饰组合。
+
+两个 MyGo 的实战教训（预览器 demo 里踩过、已修复）：
+
+1. **持久 Signal 不能在 view 里创建**——view 每次重建都会生成新信号，回调里 Set 到的是旧信号，状态永远不更新。状态必须像 `cmd/hotreload` 那样放在包级变量。
+2. **视图体里的 `Get()` 读不会让界面跟随信号**——view 只在窗口打开时跑一次，之后只有"绑定"（`Textf`、`Style` 的函数形式）或 `ui.DynamicOn` 才会在信号变化时重建。侧边栏选中态用 `ui.DynamicOn(st.page.Get, ...)` 实现。
 
 它和真机共用 `internal/scene` 与 `internal/text`，布局与字体度量同源；预览不了的是系统材质、原生菜单、对话框和 WebView。
 

@@ -40,11 +40,17 @@ var (
 	accentIn = s.Hex("#ffffff")
 )
 
+// st 是宿主侧的长期状态：按 mygo 的规则，持久 Signal 在启动时创建一次，
+// 绝不在 view 里创建（view 每帧都跑，在里面建状态等于每次重置）。
+var st = &state{
+	page:   ui.NewSignal(1),
+	dark:   ui.NewSignal(true),
+	accent: ui.NewSignal(0),
+	scale:  ui.NewSignal(1.0),
+	saved:  ui.NewSignal(false),
+}
+
 func appView() {
-	st := &state{
-		page: ui.NewSignal(1), dark: ui.NewSignal(true), accent: ui.NewSignal(0),
-		scale: ui.NewSignal(1.0), saved: ui.NewSignal(false),
-	}
 	ui.Column().Style(s.Of(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Hex("#f7f7fa")))).Children(func() {
 		ui.Row().Style(s.Of(s.Width(s.Fill), s.Height(s.Fill))).Children(func() {
 			sidebarView(st)
@@ -53,11 +59,11 @@ func appView() {
 	})
 }
 
-func navItem(label string, i int, st *state) {
-	selected := st.page.Get() == i
+func navItem(label string, i int, st *state, selected int) {
+	isSel := selected == i
 	bg := s.Hex("#00000000")
 	fg := ink
-	if selected {
+	if isSel {
 		bg, fg = s.Hex("#ffffff"), ink
 	}
 	ui.Button(label).Style(s.Of(
@@ -76,9 +82,13 @@ func sidebarView(st *state) {
 			ui.Column().Style(s.Of(s.Width(22), s.Height(22), s.Radius(6), s.Background(accent))).Children(func() {})
 			ui.Text("MyGo Preview").Style(s.Of(s.FontSize(13), s.FontWeight(s.Bold), s.TextColor(ink)))
 		})
-		for i, l := range []string{"Overview", "Appearance", "Behavior", "Shortcuts", "About"} {
-			navItem(l, i, st)
-		}
+		// DynamicOn 让选中态跟随 page 信号：视图体只跑一次，普通 Get()
+		// 读出来的样式不会随信号更新，只有绑定（或 Dynamic）才行。
+		ui.DynamicOn(st.page.Get, func(p int) {
+			for i, l := range []string{"Overview", "Appearance", "Behavior", "Shortcuts", "About"} {
+				navItem(l, i, st, p)
+			}
+		})
 		ui.Spacer()
 		ui.Text("dev · 127.0.0.1").Style(s.Of(s.FontSize(11), s.TextColor(muted)))
 	})
@@ -184,16 +194,89 @@ func (hp *host) do(fn func()) time.Duration {
 	return time.Since(t0)
 }
 
+// cursor maps the ui cursor shape the frame reports to a CSS cursor for the
+// browser, so hover feedback matches what a real window would show.
+func (hp *host) cursor() string {
+	hp.mu.Lock()
+	defer hp.mu.Unlock()
+	switch hp.tt.Cursor() {
+	case s.CursorPointer:
+		return "pointer"
+	case s.CursorText:
+		return "text"
+	case s.CursorMove:
+		return "move"
+	case s.CursorResizeEW:
+		return "ew-resize"
+	case s.CursorResizeNS:
+		return "ns-resize"
+	case s.CursorResizeNWSE:
+		return "nwse-resize"
+	case s.CursorResizeNESW:
+		return "nesw-resize"
+	case s.CursorNotAllowed:
+		return "not-allowed"
+	case s.CursorCrosshair:
+		return "crosshair"
+	case s.CursorGrab, s.CursorGrabbing:
+		return "grab"
+	default:
+		return "default"
+	}
+}
+
 type input struct {
-	Kind string  `json:"kind"`
-	X    float32 `json:"x"`
-	Y    float32 `json:"y"`
-	DX   float32 `json:"dx"`
-	DY   float32 `json:"dy"`
-	Text string  `json:"text"`
-	Dark bool    `json:"dark"`
-	W    float32 `json:"w"`
-	H    float32 `json:"h"`
+	Kind  string  `json:"kind"`
+	X     float32 `json:"x"`
+	Y     float32 `json:"y"`
+	DX    float32 `json:"dx"`
+	DY    float32 `json:"dy"`
+	Text  string  `json:"text"`
+	Key   string  `json:"key"`
+	Code  string  `json:"code"`
+	Mods  []string `json:"mods"`
+	Dark  bool    `json:"dark"`
+	W     float32 `json:"w"`
+	H     float32 `json:"h"`
+}
+
+// keyFor maps a browser KeyboardEvent to ui.Key. Printable characters go
+// through Type (text input); everything else maps by name below.
+var namedKeys = map[string]ui.Key{
+	"Enter": ui.KeyEnter, "NumpadEnter": ui.KeyEnter,
+	"Escape": ui.KeyEscape, "Backspace": ui.KeyBackspace,
+	"Tab": ui.KeyTab, "Delete": ui.KeyDelete, "Insert": ui.KeyInsert,
+	"Home": ui.KeyHome, "End": ui.KeyEnd,
+	"PageUp": ui.KeyPageUp, "PageDown": ui.KeyPageDown,
+	"ArrowLeft": ui.KeyLeft, "ArrowRight": ui.KeyRight,
+	"ArrowUp": ui.KeyUp, "ArrowDown": ui.KeyDown,
+	"F1": ui.KeyF1, "F2": ui.KeyF2, "F3": ui.KeyF3, "F4": ui.KeyF4,
+	"F5": ui.KeyF5, "F6": ui.KeyF6, "F7": ui.KeyF7, "F8": ui.KeyF8,
+	"F9": ui.KeyF9, "F10": ui.KeyF10, "F11": ui.KeyF11, "F12": ui.KeyF12,
+	"Minus": ui.KeyMinus, "Equal": ui.KeyEqual,
+	"Comma": ui.KeyComma, "Period": ui.KeyPeriod, "Slash": ui.KeySlash,
+	"Semicolon": ui.KeySemicolon, "Quote": ui.KeyQuote,
+	"BracketLeft": ui.KeyBracketLeft, "BracketRight": ui.KeyBracketRight,
+	"Backslash": ui.KeyBackslash, "Backquote": ui.KeyBackquote,
+	"ContextMenu": ui.KeyContextMenu,
+	" ": ui.KeySpace, "Spacebar": ui.KeySpace,
+}
+
+func modsOf(in input) ui.Modifiers {
+	var m ui.Modifiers
+	for _, s := range in.Mods {
+		switch s {
+		case "ctrl":
+			m |= ui.Ctrl
+		case "shift":
+			m |= ui.Shift
+		case "alt":
+			m |= ui.Alt
+		case "meta":
+			m |= ui.Super
+		}
+	}
+	return m
 }
 
 func main() {
@@ -215,7 +298,23 @@ func main() {
 		rw.Header().Set("Cache-Control", "no-store")
 		rw.Header().Set("X-Raster-Ms", fmt.Sprintf("%.2f", float64(raster.Microseconds())/1000))
 		rw.Header().Set("X-Encode-Ms", fmt.Sprintf("%.2f", float64(total.Microseconds())/1000))
+		rw.Header().Set("X-Cursor", hp.cursor())
 		rw.Write(data)
+	})
+
+	http.HandleFunc("/api/find", func(rw http.ResponseWriter, r *http.Request) {
+		text := r.URL.Query().Get("text")
+		rect, ok := func() (ui.Rect, bool) {
+			hp.mu.Lock()
+			defer hp.mu.Unlock()
+			return hp.tt.Find(text)
+		}()
+		rw.Header().Set("Content-Type", "application/json")
+		if !ok {
+			rw.Write([]byte(`{"found":false}`))
+			return
+		}
+		fmt.Fprintf(rw, `{"found":true,"x":%.2f,"y":%.2f,"w":%.2f,"h":%.2f}`, rect.X, rect.Y, rect.W, rect.H)
 	})
 
 	http.HandleFunc("/api/input", func(rw http.ResponseWriter, r *http.Request) {
@@ -228,12 +327,41 @@ func main() {
 		switch in.Kind {
 		case "click":
 			d = hp.do(func() { hp.tt.ClickAt(ui.Point{X: in.X, Y: in.Y}) })
+		case "pressedown":
+			d = hp.do(func() { hp.tt.Press(ui.Point{X: in.X, Y: in.Y}, modsOf(in)) })
+		case "pressup":
+			d = hp.do(func() { hp.tt.Release(ui.Point{X: in.X, Y: in.Y}) })
 		case "move":
 			d = hp.do(func() { hp.tt.MoveTo(ui.Point{X: in.X, Y: in.Y}) })
 		case "scroll":
 			d = hp.do(func() { hp.tt.Scroll(ui.Point{X: in.X, Y: in.Y}, in.DX, in.DY) })
 		case "type":
 			d = hp.do(func() { hp.tt.Type(in.Text) })
+		case "keydown":
+			k, ok := namedKeys[in.Key]
+			if !ok {
+				// printable keys with modifiers (Ctrl+A…) map by letter
+				if len(in.Key) == 1 && (modsOf(in)&(ui.Ctrl|ui.Alt|ui.Super)) != 0 {
+					k = ui.Key(in.Key[0]) // letters/digits share layout order below 'Space'
+				} else if len(in.Key) == 1 {
+					d = hp.do(func() { hp.tt.Type(in.Key) })
+					break
+				} else {
+					rw.Header().Set("Content-Type", "application/json")
+					json.NewEncoder(rw).Encode(map[string]any{"eventMs": 0, "ignored": true})
+					return
+				}
+			}
+			km := modsOf(in)
+			d = hp.do(func() { hp.tt.KeyPress(km, k) })
+		case "keyup":
+			k, ok := namedKeys[in.Key]
+			if !ok {
+				rw.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(rw).Encode(map[string]any{"eventMs": 0, "ignored": true})
+				return
+			}
+			d = hp.do(func() { hp.tt.KeyRelease(modsOf(in), k) })
 		case "dark":
 			d = hp.do(func() { hp.tt.SetDark(in.Dark) })
 		case "resize":
@@ -269,7 +397,7 @@ button.on{background:#2f6bff;border-color:#2f6bff;color:#fff}
 main{flex:1;display:grid;place-items:center;overflow:auto;padding:24px;background:
 radial-gradient(circle at 50% 0%,#1b1b21,#111114 70%)}
 .frame{position:relative;border-radius:10px;overflow:hidden;box-shadow:0 18px 60px #000a,0 0 0 1px #2c2c34}
-img{display:block;image-rendering:auto;cursor:default}
+img{display:block;image-rendering:auto}
 footer{padding:8px 14px;border-top:1px solid #26262c;color:#7c7c86;display:flex;gap:16px;background:#17171b}
 kbd{background:#23232a;border:1px solid #34343d;border-bottom-width:2px;border-radius:4px;padding:0 4px;font-size:11px}
 </style></head><body>
@@ -287,10 +415,10 @@ kbd{background:#23232a;border:1px solid #34343d;border-bottom-width:2px;border-r
   <span id="meta">–</span>
 </header>
 <main><div class="frame"><img id="shot" alt="preview"></div></main>
-<footer><span>click inside the frame to interact</span><span>keys go to the window</span><span>rendered by ui.Tester on the CPU</span></footer>
+<footer><span>click / drag / scroll inside the frame</span><span>keyboard goes to the focused control</span><span>rendered by ui.Tester on the CPU</span></footer>
 <script>
 const shot=document.getElementById('shot'), meta=document.getElementById('meta');
-let scale=2, dark=false, w=900, h=620, busy=false;
+let scale=2, dark=false, w=900, h=620, busy=false, down=false;
 async function refresh(t0){
   const r=await fetch('/frame.png?'+Date.now(),{cache:'no-store'});
   const blob=await r.blob();
@@ -298,6 +426,7 @@ async function refresh(t0){
   const old=shot.src; shot.src=url;
   shot.onload=()=>{ if(old.startsWith('blob:')) URL.revokeObjectURL(old);
     const raster=r.headers.get('X-Raster-Ms'), enc=r.headers.get('X-Encode-Ms');
+    shot.style.cursor=r.headers.get('X-Cursor')||'default';
     const end=performance.now();
     meta.textContent='frame '+(end-t0).toFixed(0)+'ms · raster '+raster+'ms · png '+enc+'ms';
     shot.style.width=w+'px'; shot.style.height=h+'px';
@@ -306,28 +435,47 @@ async function refresh(t0){
 function draw(){ const t0=performance.now(); refresh(t0); }
 async function send(body){
   if(busy) return; busy=true;
-  const t0=performance.now();
   await fetch('/api/input',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
   draw();
 }
-shot.addEventListener('click',e=>{
-  const r=shot.getBoundingClientRect();
-  send({kind:'click',x:(e.clientX-r.left)/r.width*w,y:(e.clientY-r.top)/r.height*h});
-});
+function pos(e){ const r=shot.getBoundingClientRect();
+  return {x:(e.clientX-r.left)/r.width*w, y:(e.clientY-r.top)/r.height*h}; }
+function modsof(e){ const m=[]; if(e.ctrlKey)m.push('ctrl'); if(e.shiftKey)m.push('shift');
+  if(e.altKey)m.push('alt'); if(e.metaKey)m.push('meta'); return m; }
+shot.addEventListener('mousedown',e=>{ down=true; const p=pos(e);
+  send({kind:'pressedown',x:p.x,y:p.y,mods:modsof(e)}); });
+window.addEventListener('mouseup',e=>{ if(!down) return; down=false; const p=pos(e);
+  send({kind:'pressup',x:p.x,y:p.y}); });
+shot.addEventListener('click',e=>{ const p=pos(e);
+  send({kind:'click',x:p.x,y:p.y}); });
 shot.addEventListener('mousemove',e=>{ /* hover is cheap but noisy: send at most every 60ms */
   const now=Date.now(); if(now-lastMove<60) return; lastMove=now;
-  const r=shot.getBoundingClientRect();
-  send({kind:'move',x:(e.clientX-r.left)/r.width*w,y:(e.clientY-r.top)/r.height*h});
+  const p=pos(e);
+  send({kind:'move',x:p.x,y:p.y});
 });
 let lastMove=0;
 shot.addEventListener('wheel',e=>{
-  const r=shot.getBoundingClientRect();
-  send({kind:'scroll',x:(e.clientX-r.left)/r.width*w,y:(e.clientY-r.top)/r.height*h,dy:e.deltaY});
+  const p=pos(e);
+  send({kind:'scroll',x:p.x,y:p.y,dx:e.deltaX,dy:e.deltaY});
   e.preventDefault();
 },{passive:false});
 window.addEventListener('keydown',e=>{
-  if(e.metaKey||e.ctrlKey||e.altKey) return;
-  if(e.key.length===1){ send({kind:'type',text:e.key}); e.preventDefault(); }
+  // let browser shortcuts through; everything else drives the preview
+  if((e.ctrlKey||e.metaKey)&&['c','v','x','a','z','y','w','r','t','n'].includes(e.key.toLowerCase())){
+    send({kind:'keydown',key:e.key.length===1?e.key.toUpperCase():e.key,mods:modsof(e)});
+    e.preventDefault(); return;
+  }
+  if(e.metaKey&&!e.ctrlKey&&!e.altKey&&e.key.length===1){ send({kind:'keydown',key:e.key.toUpperCase(),mods:['meta']}); e.preventDefault(); return; }
+  if(e.key.length===1&&!e.ctrlKey&&!e.altKey&&!e.metaKey){ send({kind:'type',text:e.key}); e.preventDefault(); return; }
+  if(e.key==='Backspace'||e.key==='Delete'||e.key==='Enter'||e.key==='Escape'||e.key==='Tab'||
+     e.key==='Home'||e.key==='End'||e.key==='PageUp'||e.key==='PageDown'||e.key.startsWith('Arrow')||
+     /^F\d{1,2}$/.test(e.key)){
+    send({kind:'keydown',key:e.key,mods:modsof(e)}); e.preventDefault(); return;
+  }
+});
+window.addEventListener('keyup',e=>{
+  if(e.key.length===1&&!e.ctrlKey&&!e.altKey&&!e.metaKey) return;
+  send({kind:'keyup',key:e.key,mods:modsof(e)});
 });
 document.getElementById('size').onchange=e=>{
   const [nw,nh]=e.target.value.split('x').map(Number); w=nw; h=nh;
