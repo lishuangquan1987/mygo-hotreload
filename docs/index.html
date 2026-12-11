@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mygo-hotreload · 让 mygo 按 r 刷新，4ms</title>
+<style>
+:root{
+  --bg:#0c0d11; --card:#14161d; --line:#232732; --ink:#eceef4; --ink2:#b6bccb;
+  --muted:#7d8496; --accent:#5b86ff; --accent-dim:#1b2540; --ok:#3ecf8e;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);
+  font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  -webkit-font-smoothing:antialiased}
+.wrap{max-width:980px;margin:0 auto;padding:0 26px}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.88em;
+  background:#1b1f29;padding:2px 6px;border-radius:5px;color:#cfd6e8}
+pre{background:#0a0b0e;border:1px solid var(--line);border-radius:12px;padding:18px 20px;overflow:auto;
+  font:13px/1.7 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#d8dded}
+pre .cm{color:#5c6478}
+pre .k{color:#7fa4ff}
+pre .s{color:#8fdc9f}
+pre .d{color:#e0a978}
+
+.hero{padding:74px 0 78px;border-bottom:1px solid var(--line);
+  background:radial-gradient(900px 380px at 72% -10%,rgba(91,134,255,.16),transparent 70%)}
+.kicker{font-size:12.5px;letter-spacing:.16em;text-transform:uppercase;color:var(--muted)}
+h1{font-size:44px;line-height:1.15;letter-spacing:-.025em;margin:14px 0 14px;font-weight:680}
+h1 em{font-style:normal;color:var(--accent)}
+.lede{font-size:17px;color:var(--ink2);max-width:720px;margin:0}
+.meta{display:flex;flex-wrap:wrap;gap:9px;margin-top:24px}
+.chip{font-size:12.5px;color:var(--ink2);border:1px solid var(--line);background:#12141a;
+  padding:5px 11px;border-radius:999px}
+.chip b{color:#fff;font-weight:600}
+
+section{padding:52px 0;border-bottom:1px solid rgba(35,39,50,.6)}
+h2{font-size:26px;letter-spacing:-.015em;margin:0 0 6px}
+h2 .n{font-size:12.5px;font-weight:600;color:var(--accent);background:var(--accent-dim);
+  border-radius:6px;padding:2px 8px;margin-right:10px;vertical-align:4px;letter-spacing:.04em}
+.sub{color:var(--muted);margin:0 0 22px;font-size:14.5px}
+p{color:var(--ink2)}
+ul{margin:12px 0 12px 20px;padding:0;color:var(--ink2)}
+li{margin:6px 0}
+
+.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:-36px;position:relative;z-index:2}
+.metric{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 18px 15px;
+  box-shadow:0 10px 30px rgba(0,0,0,.35)}
+.metric .v{font-size:30px;font-weight:660;letter-spacing:-.02em;line-height:1.15}
+.metric .v small{font-size:15px;font-weight:500;color:var(--muted);margin-left:2px}
+.metric .l{font-size:12.5px;color:var(--muted);margin-top:5px}
+.metric.hot .v{color:var(--ok)}
+.metric.cold .v{color:#ff8f6b}
+
+figure{margin:26px 0 8px}
+figure img{width:100%;display:block;border-radius:12px;border:1px solid var(--line)}
+figcaption{font-size:12.5px;color:var(--muted);margin-top:10px}
+
+table{width:100%;border-collapse:collapse;font-size:14px;margin:16px 0}
+th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:12px;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);
+  font-weight:600;background:#11131a}
+td.num{font-variant-numeric:tabular-nums;white-space:nowrap;font-weight:600}
+tr:last-child td{border-bottom:none}
+.bad{color:#ff8f6b}
+.good{color:var(--ok)}
+
+.split{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px 22px}
+.card h3{margin:0 0 8px;font-size:15.5px}
+.card p{font-size:14px;margin:6px 0}
+
+.callout{border-left:3px solid var(--accent);background:#131a2b;padding:14px 18px;border-radius:0 10px 10px 0;margin:20px 0}
+.callout p{margin:0;font-size:14.5px}
+
+.links{display:flex;flex-wrap:wrap;gap:12px;margin-top:22px}
+.btn{display:inline-flex;align-items:center;gap:8px;border:1px solid var(--line);background:var(--card);
+  color:var(--ink);padding:10px 16px;border-radius:9px;font-size:14px}
+.btn:hover{border-color:#3a4256;text-decoration:none}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#0a0c12;font-weight:600}
+
+footer{padding:38px 0 60px;color:var(--muted);font-size:13px}
+
+@media (max-width:860px){
+  h1{font-size:32px}
+  .metrics{grid-template-columns:1fr;margin-top:24px}
+  .split{grid-template-columns:1fr}
+  section{padding:38px 0}
+}
+</style>
+</head>
+<body>
+
+<div class="hero"><div class="wrap">
+  <div class="kicker">mygo · native UI · dev experience</div>
+  <h1>按 <em>r</em> 刷新，<br>4 毫秒，状态还在</h1>
+  <p class="lede">对 mygo 的 <code>mygo dev</code> 做了一次源码级体检：慢的不是刷新界面，是重新链接一个 17 MB 的二进制再冷启动。这个仓库给它做了一个半热重载，以及一个不需要 GPU 的 UI 预览器。</p>
+  <div class="meta">
+    <span class="chip">框架 <b>github.com/egoist/mygo</b></span>
+    <span class="chip">提交 <b>72b6e7b</b></span>
+    <span class="chip">环境 <b>Linux · 3 vCPU · Go 1.27.3</b></span>
+    <span class="chip">许可 <b>MIT</b></span>
+  </div>
+</div></div>
+
+<div class="wrap">
+  <div class="metrics">
+    <div class="metric cold"><div class="v">1.21<small>s</small></div><div class="l">改应用代码 → 新窗口可交互（原始）</div></div>
+    <div class="metric"><div class="v">0.76<small>s</small></div><div class="l">同一路径，3 处改动后（1.6×）</div></div>
+    <div class="metric hot"><div class="v">4<small>ms</small></div><div class="l">改 theme.json → 按 r → 界面已更新</div></div>
+  </div>
+</div>
+
+<section><div class="wrap">
+  <h2><span class="n">01</span>它长什么样</h2>
+  <p class="sub">左边点三次 <code>+</code>，计数为 3。把 <code>scale</code> 改成 1.5、<code>gap</code> 改成 26，按 <code>r</code>。</p>
+  <figure>
+    <img src="assets/reload-before-after.png" alt="按 r 前后对比">
+    <figcaption>右图计数仍然是 3，字号与间距已经变了。这次重载 5.4 ms，没有编译，没有重启进程。</figcaption>
+  </figure>
+  <div class="callout"><p><b>为什么状态能留：</b>视图不是状态的持有者。<code>store</code> 归宿主，进程活着它就在；按 r 只丢掉 element 树。</p></div>
+</div></section>
+
+<section><div class="wrap">
+  <h2><span class="n">02</span>时间到底花在哪</h2>
+  <p class="sub">一次保存，<code>mygo dev</code> 依次做：轮询快照 → go build + 链接 → SHA-256 → 替换产物 → 停旧 → 冷启动新进程。</p>
+  <table>
+    <thead><tr><th>阶段</th><th>应用代码改动</th><th>框架 ui 改动</th></tr></thead>
+    <tbody>
+      <tr><td>文件监听（250 ms 轮询 + 双 tick 确认）</td><td class="num">250–500 ms</td><td class="num">250–500 ms</td></tr>
+      <tr><td><code>go build</code>（编译 + 链接）</td><td class="num">~800 ms</td><td class="num bad">~6.4 s</td></tr>
+      <tr><td>指纹 / 落盘 / 停旧 / 启新到就绪</td><td class="num">~100 ms</td><td class="num">~100 ms</td></tr>
+      <tr><td><b>端到端</b></td><td class="num bad">1.21 s</td><td class="num bad">7.03 s</td></tr>
+    </tbody>
+  </table>
+  <div class="split">
+    <div class="card"><h3>链接占 65%</h3><p>单次 1.72 s 构建里，<code>go tool link</code> 占 1.23 s。Go 没有增量链接，每次都是整程序。开发产物 17 MB，符号表和 DWARF 是纯负担。</p></div>
+    <div class="card"><h3>ui 是 20 万行单包</h3><p>1013 个文件、202,462 行，同一个 <code>package ui</code>。改一个组件，整包重编 5.8 s。这是包边界问题，不是编译参数问题。</p></div>
+  </div>
+</div></section>
+
+<section><div class="wrap">
+  <h2><span class="n">03</span>三条路都试过了</h2>
+  <p class="sub">目标都是"把新代码装进运行中的进程"，代价完全不同。</p>
+  <table>
+    <thead><tr><th>路线</th><th>机制</th><th>实测</th><th>结论</th></tr></thead>
+    <tbody>
+      <tr><td><b>CPU 光栅预览器</b></td><td><code>ui.Tester</code> 直接出像素，浏览器显示</td><td class="num good">20 ms/帧</td><td>可行，已实现</td></tr>
+      <tr><td><b>wasm 组件 + wazero</b></td><td>view 编译成 wasip1，运行时加载</td><td class="num bad">0.40 s + 3.33 s</td><td>否决：比 native 更慢</td></tr>
+      <tr><td><b>半热重载</b></td><td>状态外置 + 重建视图，零编译</td><td class="num good">4–5 ms</td><td>可行，已实现</td></tr>
+    </tbody>
+  </table>
+  <p style="font-size:14px;color:var(--muted)">wasm 这一格的 3.33 s 是 wazero 把 14 MB 模块编译成机器码的时间，且缓存按内容哈希——改了代码必然 miss，省下的链接时间原样还了回去。</p>
+</div></section>
+
+<section><div class="wrap">
+  <h2><span class="n">04</span>核心只有四行</h2>
+  <p class="sub">把状态从视图里拿出来，其余的都跟着成立。</p>
+<pre><span class="cm">// 宿主持有：进程活着，它就在</span>
+<span class="k">var</span> st = &amp;store{count: ui.NewSignal(0)}
+
+<span class="cm">// 视图只是读它的纯函数</span>
+<span class="k">func</span> build() { ui.Textf(<span class="s">"count %d"</span>, st.count) }
+
+<span class="cm">// 按 r：只丢掉 element 树，store 一动不动</span>
+th = loadTheme(<span class="s">"theme.json"</span>); tt.Close(); tt = ui.NewTester(build, w, h)</pre>
+  <p style="font-size:14px">对比 <code>mygo dev</code> 的默认写法——<code>n := ui.NewSignal(0)</code> 写在 view 里，进程一重启全没。这一处搬移，同时换来可序列化、可回放、崩溃可恢复。</p>
+</div></section>
+
+<section><div class="wrap">
+  <h2><span class="n">05</span>拿它试一下</h2>
+  <div class="split">
+    <div class="card"><h3>半热重载</h3>
+      <p>浏览器打开 <code>127.0.0.1:5190</code>，改 theme.json，按 r。</p>
+<pre style="margin:10px 0 0"><span class="cm">$</span> go run ./cmd/hotreload</pre>
+    </div>
+    <div class="card"><h3>UI 预览器</h3>
+      <p>无 GPU、无窗口，把 native UI 光栅成 PNG，浏览器里可点可滚。</p>
+<pre style="margin:10px 0 0"><span class="cm">$</span> go run ./cmd/preview</pre>
+    </div>
+  </div>
+  <div class="links">
+    <a class="btn primary" href="https://github.com/lishuangquan1987/mygo-hotreload">GitHub 仓库</a>
+    <a class="btn" href="analysis.html">完整分析报告</a>
+    <a class="btn" href="https://github.com/lishuangquan1987/mygo-hotreload/blob/main/docs/mygo-dev-fast.patch">加速补丁</a>
+  </div>
+</div></section>
+
+<footer><div class="wrap">
+  实测于 Linux 容器（3 vCPU、无 GPU、Xvfb 软件渲染）。绝对值随机器变化，比例关系可迁移。<br>
+  分析对象 <code>github.com/egoist/mygo</code> @ 72b6e7b · MIT
+</div></footer>
+
+</body>
+</html>

@@ -1,0 +1,11 @@
+# build output
+/bin/
+/dist/
+*.test
+*.out
+
+# macOS
+.DS_Store
+
+# local overrides
+theme.local.json

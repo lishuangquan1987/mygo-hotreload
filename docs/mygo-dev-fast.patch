@@ -1,0 +1,46 @@
+diff --git a/cmd/mygo/dev.go b/cmd/mygo/dev.go
+index 42060ac..7e79a23 100644
+--- a/cmd/mygo/dev.go
++++ b/cmd/mygo/dev.go
+@@ -321,7 +321,7 @@ func (s *devSession) run(ctx context.Context, c *Config) error {
+ 	} else {
+ 		warnf("%v", err)
+ 	}
+-	changes := w.watch(ctx, 250*time.Millisecond)
++	changes := w.watch(ctx, 100*time.Millisecond)
+ 	keys := readKeys()
+ 
+ 	type result struct {
+@@ -655,7 +655,18 @@ func (s *devSession) buildAndLaunch(ctx context.Context, t *task, running [32]by
+ 		cleanup()
+ 		return nil, sum, err
+ 	}
+-	err = goBuild(ctx, c, t, bin, nil, "-ldflags", strings.TrimSpace(packageFlags(dc)))
++	// Development builds are rebuilt on every save: leave out what only
++	// shipping needs. Stripping the symbol table and DWARF cuts the link and
++	// the file by about half, which is most of the wait; VCS stamping runs
++	// git in each build and changes the build ID for nothing. MYGO_DEV_SYMBOLS=1
++	// keeps both, for a debugger or a profiler.
++	flags := []string{"-buildvcs=false"}
++	ldflags := strings.TrimSpace(packageFlags(dc))
++	if os.Getenv("MYGO_DEV_SYMBOLS") != "1" {
++		ldflags = strings.TrimSpace(ldflags + " -s -w")
++	}
++	flags = append(flags, "-ldflags", ldflags)
++	err = goBuild(ctx, c, t, bin, nil, flags...)
+ 	cleanup()
+ 	if err != nil {
+ 		return nil, sum, err
+diff --git a/cmd/mygo/web.go b/cmd/mygo/web.go
+index 8a6f167..c7c7bc6 100644
+--- a/cmd/mygo/web.go
++++ b/cmd/mygo/web.go
+@@ -411,7 +411,7 @@ func runWebDev(ctx context.Context, c *Config, port int, open bool, locale strin
+ 	} else {
+ 		warnf("%v", err)
+ 	}
+-	changes := w.watch(ctx, 250*time.Millisecond)
++	changes := w.watch(ctx, 100*time.Millisecond)
+ 	keys := readKeys()
+ 	if err := generateI18n(c); err != nil {
+ 		return err
