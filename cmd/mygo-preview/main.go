@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -34,11 +35,14 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+
+	"github.com/lishuangquan1987/mygo-hotreload/design"
 	"time"
 )
 
 type config struct {
 	dir      string
+	mode     string
 	view     string
 	pkgDir   string // directory of the package containing the view
 	addr     string
@@ -55,6 +59,7 @@ var (
 
 func main() {
 	cfg := &config{interval: 250 * time.Millisecond}
+	flag.StringVar(&cfg.mode, "mode", "design", "preview mode: design (no build, interprets the view) or build (compile a wrapper for full interaction)")
 	flag.StringVar(&cfg.view, "view", "", "view function name, e.g. AppView (default: scan for it)")
 	flag.StringVar(&cfg.addr, "addr", "127.0.0.1:5180", "preview listen address")
 	flag.StringVar(&cfg.theme, "theme", "theme.json", "theme file to watch for hot rebuilds (relative to project)")
@@ -76,6 +81,11 @@ func main() {
 		fatal("%s is not a Go module (no go.mod) 鈥?run inside your mygo project", abs)
 	}
 
+	if cfg.mode == "design" {
+		runDesign(cfg)
+		return
+	}
+
 	pkgDir, pkgName, view, err := findView(cfg)
 	if err != nil {
 		fatal("%v\n  (the view must be an exported no-arg function building ui.* elements in a non-main package; or pass -view <Name>)", err)
@@ -93,6 +103,86 @@ func main() {
 	if err := supervise(cfg); err != nil {
 		fatal("%v", err)
 	}
+}
+
+// runDesign serves the interpreted view HTML, re-parsing on every file
+// change: no go build anywhere, refreshes in milliseconds.
+func runDesign(cfg *config) {
+	pkgDir, _, view, err := findView(cfg)
+	if err != nil {
+		fatal("%v", err)
+	}
+	fmt.Printf("mygo-preview (design mode): project %s\n  view: %s (%s) — no build; edits refresh in ms\n",
+		cfg.dir, view, relToModule(cfg, pkgDir))
+	serveDesign(cfg, pkgDir, view)
+}
+
+func serveDesign(cfg *config, pkgDir, view string) {
+	fmt.Printf("mygo-preview (design mode): project %s\n  view: %s — no build; edits refresh in ms\n",
+		cfg.dir, view)
+
+	http.HandleFunc("/", func(rw http.ResponseWriter, r *http.Request) {
+		theme := readThemeMap(filepath.Join(cfg.dir, cfg.theme))
+		res, err := design.Parse(pkgDir, view, theme)
+		if err != nil {
+			rw.Header().Set("Content-Type", "text/html; charset=utf-8")
+			fmt.Fprintf(rw, `<html><body style="background:#1a1014;color:#ff8a8a;font:14px ui-monospace,monospace;padding:24px"><h2>design parse error</h2><pre>%s</pre></body></html>`, htmlEscape(err.Error()))
+			return
+		}
+		for _, d := range res.Diags {
+			log.Printf("design: %s", d)
+		}
+		rw.Header().Set("Content-Type", "text/html; charset=utf-8")
+		rw.Header().Set("Cache-Control", "no-store")
+		page := res.HTML("mygo preview · " + view)
+		// live reload: poll the source version, reload the page on change
+		page = strings.Replace(page, "</body>",
+			`<script>let v0=0;setInterval(async()=>{try{const r=await fetch("/api/version");const j=await r.json();if(v0===0){v0=j.v}else if(j.v!==v0){location.reload()}}catch(e){}},600)</script></body>`, 1)
+		rw.Write([]byte(page))
+	})
+	// lightweight live-reload: page polls a version endpoint; on change it reloads
+	http.HandleFunc("/api/version", func(rw http.ResponseWriter, r *http.Request) {
+		v := sourceVersion(cfg.dir, cfg.theme)
+		rw.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(rw, `{"v":%d}`, v)
+	})
+	if cfg.open {
+		go openBrowser("http://" + cfg.addr)
+	}
+	log.Printf("mygo design preview on http://%s (view %s)", cfg.addr, view)
+	if err := http.ListenAndServe(cfg.addr, nil); err != nil {
+		fatal("%v", err)
+	}
+}
+
+func htmlEscape(s string) string {
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+	return r.Replace(s)
+}
+
+// readThemeMap parses the theme JSON into a generic map for the interpreter.
+func readThemeMap(path string) map[string]any {
+	m := map[string]any{}
+	if b, err := os.ReadFile(path); err == nil {
+		json.Unmarshal(b, &m)
+	}
+	return m
+}
+
+// sourceVersion hashes mtimes of watched files into a stable counter.
+var lastVersion int
+
+func sourceVersion(dir, theme string) int {
+	h := 0
+	for _, f := range watchableFiles(dir) {
+		if fi, err := os.Stat(f); err == nil {
+			h += int(fi.ModTime().UnixNano())
+		}
+	}
+	if h != lastVersion {
+		lastVersion = h
+	}
+	return h
 }
 
 var traceFile *os.File
@@ -142,7 +232,7 @@ func findView(cfg *config) (dir, pkg, view string, err error) {
 				if len(body) > 800 {
 					body = body[:800]
 				}
-				if strings.Count(body, "ui.") >= 2 {
+				if strings.Count(body, "ui.") >= 1 {
 					candidates = append(candidates, struct{ dir, pkg, name string }{path, pkgName, m[1]})
 				}
 			}
