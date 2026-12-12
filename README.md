@@ -22,6 +22,21 @@
 
 **环境要求**：[Go](https://go.dev/dl/) ≥ 1.27（`go.mod` 与 mygo 的要求一致）、任意现代浏览器。无需 CGO、无需 GPU、无需窗口系统——Windows / macOS / Linux 均可直接跑。
 
+### 想要 gopls 那种感觉：golive
+
+上面那个工具是「保存即重编译重启」，浏览器每次都要重连。如果你要的是编辑器里 gopls 的体感——**进程常驻、文件一变就知道、按 `r` 才换上新版本、页面不闪**——用 `cmd/live`：
+
+```bash
+go build -o golive.exe ./cmd/live
+golive.exe E:\path\to\your-mygo-app      # http://127.0.0.1:5180
+```
+
+保存 `.go` 只做后台编译（旧画面不动，右上角变 `ready`），按 `r` 再原子切换（**25–48 ms**）；保存 `theme.json` 直接进程内重建（**8–9 ms**，状态不丢）；编译失败时错误推到页面顶部，旧版本继续服务。
+
+一个包里有多少个界面都行：启动时把它们全扫出来，右上角下拉框直接切（**3–7 ms**，不编译不重启），按 `r` 换代码后还停在刚才那个界面上。
+
+原理是把 gopls 的**结构**搬过来：常驻进程持有对外端口 → renderer 在随机端口 → 反向代理切换 → SSE 推送 → fsnotify 事件。详见 [`cmd/live/README.md`](cmd/live/README.md)。
+
 ### 用在真实项目中：mygo-preview 工具（推荐）
 
 把这个仓库编译成一个 exe，指向**任何** mygo 原生 UI 项目，立刻获得浏览器实时预览：
