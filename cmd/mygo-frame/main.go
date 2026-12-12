@@ -28,6 +28,7 @@ func main() {
 	out := flag.String("out", "", "output directory (default: <project>/.mygopreview/frame)")
 	title := flag.String("title", "", "site title")
 	serve := flag.String("serve", "", "serve the site on this address (e.g. 127.0.0.1:7780)")
+	check := flag.Bool("check", false, "diff the wireframe against the real UI page by page")
 	flag.Parse()
 
 	if *out == "" {
@@ -38,6 +39,7 @@ func main() {
 		Pattern: *pattern,
 		Out:     *out,
 		Title:   *title,
+		Check:   *check,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "mygo-frame:", err)

@@ -12,6 +12,7 @@ package frame
 
 import (
 	"fmt"
+	"os"
 	"go/ast"
 	"go/token"
 	"go/types"
@@ -30,6 +31,7 @@ type Options struct {
 	Out     string // output directory
 	Title   string
 	UIPkg   string // mygo ui import path (default: github.com/egoist/mygo/ui)
+	Check   bool   // after rendering, diff the wireframe against the real UI
 }
 
 // Stats summarizes a run. Coverage is exact: every component call and every
@@ -123,6 +125,11 @@ func Run(opts Options) (*Stats, error) {
 	t2 := time.Now()
 	err = a.render()
 	a.st.RenderMS = ms(time.Since(t2))
+	if opts.Check {
+		if cerr := a.Check(); cerr != nil {
+			fmt.Fprintf(os.Stderr, "frame check: %v\n", cerr)
+		}
+	}
 	return &a.st, err
 }
 

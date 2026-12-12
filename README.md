@@ -1,4 +1,67 @@
-# mygo-preview
+# mygo-hotreload
+
+mygo（Go 原生 UI）项目的两个开发工具：**静态线框**（不编译项目，秒级出 HTML）与
+**实时预览**（编译项目，像素级真）。都适用于任何 mygo 项目。
+
+---
+
+## 一、静态线框：`mygo-frame`（新增）
+
+分析每个 `func(*ui.Context)` 的调用树，翻译为 HTML——**不编译、不链接**。
+
+### 快速入门
+
+```bash
+cd mygo-hotreload
+go run ./cmd/mygo-frame -project ../mygo-antdesign                     # 生成线框站点
+go run ./cmd/mygo-frame -project ../mygo-antdesign -serve 127.0.0.1:7780   # 起服务预览
+go run ./cmd/mygo-frame -project ../mygo-antdesign -check              # 逐页与真实 UI 校验
+```
+
+产物在 `<项目>/.mygopreview/frame/`：`index.html`（侧栏 367 个视图函数 + 覆盖率页脚）、
+`pages/*.html`（每视图一页）、`check-report.md`（逐页差异报告）。
+
+### 校验结果（antdesign 实测）
+
+| 页面结论 | 数量 |
+|---|---|
+| ✓ 全部文本命中 | 66 |
+| △ 动态文本/代码块（线框显示 `«表达式»` 占位，如日历 95 个日期格） | 289 |
+| ✗ 真正的翻译错误 | **0** |
+| 缺页 | 0 |
+
+### 覆盖模型（每个调用都有归属，页脚精确分桶）
+
+```
+组件调用 1430 = 已渲染 1430（专用映射 + 签名驱动）+ 非视觉跳过 318（返回值不是 ui.Element）
+样式方法 2455 = CSS 1131 + 非视觉忽略 1324（行为/无障碍方法）
+覆盖 100%
+```
+
+### 原理（四层）
+
+1. **分析**：`go/packages` 载入 app 包（依赖保持编译态）——装载 5 s、走树 <1 s；
+   依赖的导出数据可缓存，二次分析 <1 s。
+2. **走树**：builder 链（`row := ui.Row(c).Gap(8)`）、`Children(func(){…})` 后挂子树、
+   同包函数递归（`View → pageColumn → …`，`visiting` 防环）、if/for/switch 变成带
+   源码标签的块（`if g.dark`）、`ui.Local` 等状态工厂跳过。
+3. **翻译**：mygo 原生 `ui.Element` 有 **356 个方法 ≈ CSS 属性面**
+   （AlignItems/Justify/Gap/Padding/Radius/Grid/LinearGradient/Shadow/…），
+   `internal/frame/style.go` 建映射表；组件库（ant）是扩展包（`comp.go` 的 `applyAnt`）。
+   样式**不是字面量而是公式**——`Space(n)=n*4`、`ControlHeight=Space(8)`、
+   `PaddingX=Space(4)-1`——`evalExpr` 在分析期算成具体值。
+4. **校验**：`-check` 在目标项目内生成一次性 runner，逐页真实渲染导出 `Texts()`，
+   与线框 HTML 文本逐页对比；`go:embed` 代码行通过"项目源文件行集合"确定性排除。
+
+### 诚实边界
+
+- 运行时状态不求值：条件分支以源码标签呈现，动态文本显示 `«表达式»`；
+- 字体度量与真机有细微差（可用 `@font-face` 加载同一套 TTF 缩小）；
+- 复杂交互逻辑不执行——这是**评审级线框**，像素级请用下面的实时预览。
+
+---
+
+## 二、实时预览：`mygo-preview`（像素级真）
 
 给 [mygo](https://github.com/egoist/mygo)（用 Go 写原生 UI）做的**设计期预览器**：指向任意 mygo 项目，浏览器里就是真实界面——鼠标移上去会变色、能滚、能点、能打字；改一行代码界面跟着变，不用开窗口、不用打包 app。
 
