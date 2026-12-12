@@ -1,0 +1,22 @@
+package main
+
+import (
+	"image/png"
+	"os"
+
+	app "github.com/lishuangquan1987/mygo-antdesign/gallery"
+	"github.com/egoist/mygo/ui"
+)
+
+func main() {
+	g := app.NewGallery()
+	tt := ui.NewTester(g.View, 1280, 800)
+	f, err := os.Create(os.Args[2])
+	if err != nil {
+		panic(err)
+	}
+	defer f.Close()
+	if err := png.Encode(f, tt.Image()); err != nil {
+		panic(err)
+	}
+}

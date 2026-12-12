@@ -1,55 +1,129 @@
 // Package hostlib is the embeddable preview host for mygo native UI apps.
-// Embed it in a generated wrapper inside the target project:
 //
-//	host.Serve(host.Options{View: myapp.AppView, Width: 900, Height: 620})
+// It runs an app's root view inside a headless ui.Tester, rasterises frames on
+// the CPU, streams them to a browser, and maps browser input back to tester
+// events. No GPU, no window server, no app bundle: the same preview works on
+// Windows, macOS and Linux, and inside a container.
 //
-// It runs the view in a headless ui.Tester, streams PNG frames to a browser,
-// maps browser input back to tester events, watches the theme file for hot
-// rebuilds (state survives), and reports build errors pushed by the
-// mygo-preview tool while it recompiles the project.
+// The host is API-generation agnostic. mygo v0.x views take a *ui.Context and
+// mygo v1.x views take no argument; the Tester entry point and several input
+// calls also differ. That difference is isolated in one driver file
+// (driver.go), which the mygo-preview tool writes to match the target
+// project's go.mod when it vendors this package. Options.View is therefore an
+// `any` holding whichever signature the driver expects.
 package hostlib
 
 import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"image"
 	"image/png"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
-
-	"github.com/egoist/mygo/ui"
-	s "github.com/egoist/mygo/style"
 )
 
 // Options configures Serve.
 type Options struct {
-	// View is the app's view: a no-arg function reading package-level
-	// signals (persistent state) and external data. It must be a pure
-	// function of state — mygo runs it once per window.
-	View func()
+	// View is the app's root view, a pure function of state (mygo runs it
+	// once per window). Its type follows the project's mygo generation:
+	//
+	//	mygo v0.x: func(c *ui.Context)
+	//	mygo v1.x: func()
+	//
+	// Pass a method value (app.View) or a no-arg builder; callers that
+	// generate the adapter need not care which generation is in use.
+	View any
 	// Width and Height are the window size in DIPs.
 	Width, Height float32
 	// Addr is the listen address; default 127.0.0.1:5180.
 	Addr string
 	// Title shows in the browser header; default "mygo preview".
 	Title string
-	// ThemeFile, when set, is watched: a change calls OnReload then
-	// rebuilds the view tree without recompiling — signals survive.
+	// ThemeFile, when set, is watched: a change calls OnReload then rebuilds
+	// the view tree without recompiling — signals survive.
 	ThemeFile string
-	// OnReload runs before every rebuild (manual, theme or pushed).
-	// Re-read external data here; package-level signals need nothing.
+	// OnReload runs before every rebuild (manual, theme or pushed). Re-read
+	// external data here; package-level signals need nothing.
 	OnReload func()
+	// Project names what is being previewed (usually the module or package
+	// name). Other previews show it in their project switcher.
+	Project string
+	// App is the view's owner (the value the tool built before calling
+	// Serve). When it implements StateSaver/StateLoader, its state survives a
+	// recompile: the tool asks for a dump before replacing the process.
+	App any
+	// StateFile is where that dump is written and read.
+	StateFile string
+	// ControlURL is the tool's control endpoint. The page's "rebuild" asks the
+	// tool to recompile; without it, only an in-place reload is possible.
+	ControlURL string
+	// RegistryDir, when set, is a directory every preview writes itself into:
+	// the page lists those siblings so a running workspace can be switched
+	// between without restarting anything.
+	RegistryDir string
+	// SessionFile, when set, receives a small JSON description of the running
+	// host (URL, window size, pid). Editors and test harnesses use it to find
+	// the preview when the port was chosen by the OS (-addr 127.0.0.1:0).
+	SessionFile string
+	// Quiet silences the startup log line.
+	Quiet bool
 }
 
+// tester is the subset of ui.Tester the host drives. Each mygo generation
+// spells these calls differently, so driver.go implements this interface.
+type tester interface {
+	// Image rasterises the current frame at the host's scale.
+	Image() *image.RGBA
+	// Close releases the tester's window and element tree.
+	Close()
+	Click(x, y float32)
+	Press(x, y float32, mods []string)
+	Release(x, y float32)
+	Move(x, y float32)
+	Scroll(x, y, dx, dy float32)
+	Type(text string)
+	// KeyDown reports whether the key name was recognised.
+	KeyDown(mods []string, key string) bool
+	KeyUp(key string) bool
+	SetDark(dark bool)
+	Resize(w, h float32)
+	SetScale(scale float32)
+	// Cursor is the CSS cursor name for the current pointer position.
+	Cursor() string
+	// Find returns the rect of the first element labelled text.
+	Find(text string) (rect, bool)
+	// ClickLabel clicks the element labelled text, choosing an instance that
+	// is actually reachable on screen (not clipped, not covered).
+	ClickLabel(text string) error
+	// Texts lists the visible labels, for tests and page discovery.
+	Texts() []string
+	// TextInputActive reports whether a text field holds focus.
+	TextInputActive() bool
+	// Dirty reports whether the view asked for another frame (animation,
+	// pending layout). Hosts use it to skip rasterising an idle UI.
+	Dirty() bool
+}
+
+// rect is a widget rectangle in DIPs.
+type rect struct{ X, Y, W, H float32 }
+
 // host renders and serves one view.
+// httpClient posts small control messages to the tool.
+var httpClient = &http.Client{Timeout: 5 * time.Second}
+
 type host struct {
 	mu          sync.Mutex
-	tt          *ui.Tester
+	tt          tester
 	w, h        float32
+	scale       float32
 	opt         Options
 	reloads     int
 	autoReloads int
@@ -59,6 +133,21 @@ type host struct {
 	themeMtime  time.Time
 	themeText   string
 	frames      int
+	started     time.Time
+	// building is pushed by the tool while it recompiles: the page shows it so
+	// a slow link does not look like a dead button.
+	building bool
+
+	// frameID counts distinct frames served; lastPix is the RGBA of the last
+	// one, so an idle or unchanged UI costs a memcmp instead of a PNG encode.
+	frameID int
+	// dirty is set by every input and by reloads: a repaint can happen inside
+	// the event that causes it, so "no frame pending" does not mean "nothing
+	// changed on screen". It is what makes hover and drag feedback show up.
+	dirty   bool
+	lastPix []byte
+	rows    []byte // stride-compaction scratch
+	out     []byte // copy handed to the network, made under the lock
 }
 
 // Serve blocks serving the preview UI until the process exits.
@@ -78,10 +167,19 @@ func Serve(o Options) error {
 	if o.Title == "" {
 		o.Title = "mygo preview"
 	}
-	hp := &host{w: o.Width, h: o.Height, opt: o}
+
+	watchParent()
+	restoreState(o)
+
+	hp := &host{w: o.Width, h: o.Height, scale: 1, opt: o, started: time.Now()}
 	t0 := time.Now()
-	hp.tt = ui.NewTester(o.View, o.Width, o.Height)
+	tt, err := newTester(o.View, o.Width, o.Height)
+	if err != nil {
+		return err
+	}
+	hp.tt = tt
 	hp.buildMs = time.Since(t0)
+
 	if o.ThemeFile != "" {
 		if b, err := os.ReadFile(o.ThemeFile); err == nil {
 			hp.themeText = string(b)
@@ -92,20 +190,53 @@ func Serve(o Options) error {
 		go hp.watchTheme()
 	}
 
-	http.HandleFunc("/", func(rw http.ResponseWriter, r *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(rw http.ResponseWriter, r *http.Request) {
 		rw.Header().Set("Content-Type", "text/html; charset=utf-8")
 		rw.Write([]byte(pageHTML(o.Title)))
 	})
-	http.HandleFunc("/frame.png", func(rw http.ResponseWriter, r *http.Request) {
-		data, raster, total := hp.png()
-		rw.Header().Set("Content-Type", "image/png")
+	// /frame.png serves a PNG (tools, screenshots, the page walker).
+	// /frame.raw serves the same frame as raw RGBA for the browser UI: no PNG
+	// encoder in the interactive path, which is what keeps hover and drag
+	// feedback close to a real window.
+	mux.HandleFunc("/frame.png", func(rw http.ResponseWriter, r *http.Request) {
+		data, raster, total, id, ok := hp.png(sinceOf(r))
 		rw.Header().Set("Cache-Control", "no-store")
+		rw.Header().Set("X-Cursor", hp.cursor())
+		if !ok {
+			rw.Header().Set("X-Frame", strconv.Itoa(id))
+			rw.WriteHeader(http.StatusNoContent)
+			return
+		}
+		rw.Header().Set("Content-Type", "image/png")
+		rw.Header().Set("X-Frame", strconv.Itoa(id))
 		rw.Header().Set("X-Raster-Ms", fmt.Sprintf("%.2f", float64(raster.Microseconds())/1000))
 		rw.Header().Set("X-Encode-Ms", fmt.Sprintf("%.2f", float64(total.Microseconds())/1000))
-		rw.Header().Set("X-Cursor", hp.cursor())
 		rw.Write(data)
 	})
-	http.HandleFunc("/api/input", func(rw http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/frame.raw", func(rw http.ResponseWriter, r *http.Request) {
+		hp.mu.Lock()
+		pix, w, h, id, ok := hp.rasterLocked(sinceOf(r))
+		if ok {
+			// The tester may rasterise again before this response is written,
+			// so hand the network its own copy.
+			hp.out = append(hp.out[:0], pix...)
+		}
+		buf, w, h := hp.out, w, h
+		hp.mu.Unlock()
+		rw.Header().Set("Cache-Control", "no-store")
+		rw.Header().Set("X-Cursor", hp.cursor())
+		rw.Header().Set("X-Frame", strconv.Itoa(id))
+		if !ok {
+			rw.WriteHeader(http.StatusNoContent)
+			return
+		}
+		rw.Header().Set("Content-Type", "application/octet-stream")
+		rw.Header().Set("X-W", strconv.Itoa(w))
+		rw.Header().Set("X-H", strconv.Itoa(h))
+		rw.Write(buf)
+	})
+	mux.HandleFunc("/api/input", func(rw http.ResponseWriter, r *http.Request) {
 		var in input
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			http.Error(rw, err.Error(), 400)
@@ -114,19 +245,119 @@ func Serve(o Options) error {
 		rw.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(rw).Encode(hp.input(in))
 	})
-	http.HandleFunc("/api/reload", func(rw http.ResponseWriter, r *http.Request) {
+	// /api/click clicks the centre of the first element labelled text — how
+	// tests and the page walker navigate without coordinate arithmetic.
+	mux.HandleFunc("/api/click", func(rw http.ResponseWriter, r *http.Request) {
+		text := r.URL.Query().Get("text")
+		if text == "" {
+			var body struct{ Text string `json:"text"` }
+			json.NewDecoder(r.Body).Decode(&body)
+			text = body.Text
+		}
+		x, y, ok := hp.clickText(text)
+		rw.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(rw, `{"ok":%t,"x":%.2f,"y":%.2f}`, ok, x, y)
+	})
+	// /api/dump writes the app's state so the next build can pick it up.
+	mux.HandleFunc("/api/dump", func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Type", "application/json")
+		saver, ok := o.App.(StateSaver)
+		if !ok || o.StateFile == "" {
+			fmt.Fprint(rw, `{"ok":false,"reason":"the app does not implement SaveState"}`)
+			return
+		}
+		b, err := saver.SaveState()
+		if err != nil {
+			fmt.Fprintf(rw, `{"ok":false,"reason":%q}`, err.Error())
+			return
+		}
+		if err := os.WriteFile(o.StateFile, b, 0o644); err != nil {
+			fmt.Fprintf(rw, `{"ok":false,"reason":%q}`, err.Error())
+			return
+		}
+		fmt.Fprintf(rw, `{"ok":true,"bytes":%d}`, len(b))
+	})
+	// /api/patchtext rewrites a changed string literal in this process and
+	// repaints: the "changed one label" case needs no recompile at all.
+	mux.HandleFunc("/api/patchtext", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Pairs []TextPatch `json:"pairs"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			http.Error(rw, err.Error(), 400)
+			return
+		}
+		hp.mu.Lock()
+		n, err := patchTextInProcess(in.Pairs)
+		hp.mu.Unlock()
+		rw.Header().Set("Content-Type", "application/json")
+		if err != nil {
+			fmt.Fprintf(rw, `{"ok":false,"patched":%d,"reason":%q}`, n, err.Error())
+			return
+		}
+		d, _ := hp.reload() // repaint the tree so the new text shows up
+		fmt.Fprintf(rw, `{"ok":true,"patched":%d,"reloadMs":%.2f}`, n, float64(d.Microseconds())/1000)
+	})
+	// /api/rebuild asks the tool to recompile the project. The host cannot do
+	// it itself: the view is compiled into this process.
+	mux.HandleFunc("/api/rebuild", func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Type", "application/json")
+		if o.ControlURL == "" {
+			fmt.Fprint(rw, `{"ok":false,"reason":"no control channel (single-process preview)"}`)
+			return
+		}
+		resp, err := httpClient.Post(strings.TrimSuffix(o.ControlURL, "/")+"/rebuild", "application/json", nil)
+		if err != nil {
+			fmt.Fprintf(rw, `{"ok":false,"reason":%q}`, err.Error())
+			return
+		}
+		resp.Body.Close()
+		fmt.Fprint(rw, `{"ok":true}`)
+	})
+	// /api/building is pushed by the tool: true while it compiles.
+	mux.HandleFunc("/api/building", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Building bool `json:"building"`
+		}
+		json.NewDecoder(r.Body).Decode(&in)
+		hp.mu.Lock()
+		hp.building = in.Building
+		hp.mu.Unlock()
+		rw.Header().Set("Content-Type", "application/json")
+		rw.Write([]byte(`{"ok":true}`))
+	})
+	// /api/ping is the cheapest possible liveness signal: the workspace list
+	// probes every sibling preview with it.
+	mux.HandleFunc("/api/ping", func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Type", "application/json")
+		rw.Write([]byte(`{"ok":true}`))
+	})
+	// /api/workspace lists the previews running on this machine, so the page
+	// can offer a project switcher.
+	mux.HandleFunc("/api/workspace", func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Type", "application/json")
+		rw.Header().Set("Cache-Control", "no-store")
+		json.NewEncoder(rw).Encode(map[string]any{
+			"entries": registryList(o.RegistryDir, os.Getpid()),
+		})
+	})
+	mux.HandleFunc("/api/texts", func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(rw).Encode(map[string]any{"texts": hp.texts()})
+	})
+	mux.HandleFunc("/api/reload", func(rw http.ResponseWriter, r *http.Request) {
 		d, errMsg := hp.reload()
 		rw.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(rw, `{"ms":%.2f,"err":%q,"stats":%s}`,
 			float64(d.Microseconds())/1000, errMsg, hp.statsJSON())
 	})
-	http.HandleFunc("/api/stats", func(rw http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/stats", func(rw http.ResponseWriter, r *http.Request) {
 		rw.Header().Set("Content-Type", "application/json")
 		rw.Write([]byte(hp.statsJSON()))
 	})
-	// BuildBuildErr is pushed by the mygo-preview tool when a rebuild of
-	// the surrounding project failed: the last good build keeps serving.
-	http.HandleFunc("/api/builderr", func(rw http.ResponseWriter, r *http.Request) {
+	// /api/builderr is pushed by the mygo-preview tool when a rebuild of the
+	// surrounding project failed: the last good build keeps serving.
+	mux.HandleFunc("/api/builderr", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct{ Err string `json:"err"` }
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			http.Error(rw, err.Error(), 400)
@@ -138,38 +369,189 @@ func Serve(o Options) error {
 		rw.Header().Set("Content-Type", "application/json")
 		rw.Write([]byte(`{"ok":true}`))
 	})
-	// Find reports an element's rect by label text, for tests and tools.
-	http.HandleFunc("/api/find", func(rw http.ResponseWriter, r *http.Request) {
-		text := r.URL.Query().Get("text")
-		rect, ok := func() (ui.Rect, bool) {
-			hp.mu.Lock()
-			defer hp.mu.Unlock()
-			return hp.tt.Find(text)
-		}()
+	mux.HandleFunc("/api/find", func(rw http.ResponseWriter, req *http.Request) {
+		r, ok := hp.find(req.URL.Query().Get("text"))
 		rw.Header().Set("Content-Type", "application/json")
 		if !ok {
 			rw.Write([]byte(`{"found":false}`))
 			return
 		}
-		fmt.Fprintf(rw, `{"found":true,"x":%.2f,"y":%.2f,"w":%.2f,"h":%.2f}`, rect.X, rect.Y, rect.W, rect.H)
+		fmt.Fprintf(rw, `{"found":true,"x":%.2f,"y":%.2f,"w":%.2f,"h":%.2f}`, r.X, r.Y, r.W, r.H)
 	})
-	log.Printf("mygo preview on http://%s (view %dx%d DIP)", o.Addr, int(o.Width), int(o.Height))
-	return http.ListenAndServe(o.Addr, nil)
+
+	ln, err := net.Listen("tcp", o.Addr)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", o.Addr, err)
+	}
+	addr := servedAddr(ln.Addr().String())
+	url := "http://" + addr + "/"
+	entryPath := registryWrite(o.RegistryDir, Entry{
+		Name:    o.Title,
+		Project: o.Project,
+		Path:    sessionProjectPath(o),
+		URL:     url,
+		PID:     os.Getpid(),
+		Started: time.Now().Format(time.RFC3339),
+	})
+	if entryPath != "" {
+		defer os.Remove(entryPath)
+	}
+	if o.SessionFile != "" {
+		writeSession(o.SessionFile, session{
+			URL: url, Addr: addr, Title: o.Title,
+			Width: int(o.Width), Height: int(o.Height),
+			PID: os.Getpid(), Manager: envInt("MYGO_PREVIEW_MANAGER"),
+			Started: time.Now().Format(time.RFC3339),
+		})
+	}
+	if !o.Quiet {
+		// One line, stable shape: editors and scripts parse it.
+		log.Printf("mygo preview on %s (view %dx%d DIP)", url, int(o.Width), int(o.Height))
+	}
+	return http.Serve(ln, mux)
 }
 
-func (hp *host) png() ([]byte, time.Duration, time.Duration) {
+// session is what SessionFile holds: enough for an editor to reach the
+// preview without guessing a port, and to tell a stale file from a live one.
+type session struct {
+	URL     string `json:"url"`
+	Addr    string `json:"addr"`
+	Title   string `json:"title"`
+	Width   int    `json:"width"`
+	Height  int    `json:"height"`
+	PID int `json:"pid"`
+	// Manager is the mygo-preview process that spawned this host: stopping it
+	// is how a script or an editor tears the whole preview down.
+	Manager int    `json:"manager,omitempty"`
+	Started string `json:"started"`
+}
+
+// envInt reads a pid an editor or the tool passed down the environment.
+func envInt(key string) int {
+	n, _ := strconv.Atoi(os.Getenv(key))
+	return n
+}
+
+func writeSession(path string, s session) {
+	b, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
+}
+
+// sessionProjectPath is what a registry entry keys on: the previewed project's
+// root, taken from the directory the host was started in.
+func sessionProjectPath(o Options) string {
+	if o.SessionFile != "" {
+		// <project>/.mygopreview/session.json
+		return filepath.Dir(filepath.Dir(o.SessionFile))
+	}
+	if wd, err := os.Getwd(); err == nil {
+		return wd
+	}
+	return ""
+}
+
+// servedAddr turns a listener address into something a browser can use: an
+// unspecified host (":5180", "[::]:5180") becomes the loopback address.
+func servedAddr(a string) string {
+	host, port, err := net.SplitHostPort(a)
+	if err != nil {
+		return a
+	}
+	if host == "" || host == "::" || host == "0.0.0.0" {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port)
+}
+
+// sinceOf reads the client's frame id (?since=N): 0 asks for a frame
+// unconditionally.
+func sinceOf(r *http.Request) int {
+	n, _ := strconv.Atoi(r.URL.Query().Get("since"))
+	return n
+}
+
+// rasterLocked returns the current frame's pixels and id, and reports whether
+// they differ from what the client already has. An idle UI costs a Dirty check
+// and a memcmp, not a rasterise and a PNG encode.
+func (hp *host) rasterLocked(since int) (pix []byte, w, h int, id int, ok bool) {
+	// stale means the client does not hold the current frame: a fresh tab
+	// (?since=0), a client that missed one, or a host that just restarted and
+	// reset its counter (the client's id is then ahead of ours).
+	stale := since == 0 || since != hp.frameID
+	// Nothing happened at all: no input, no pending frame, and the client
+	// already holds this frame.
+	if hp.frameID > 0 && !stale && !hp.dirty && !hp.tt.Dirty() {
+		return nil, 0, 0, hp.frameID, false
+	}
+	hp.dirty = false
+	img := hp.tt.Image()
+	b := img.Bounds()
+	w, h = b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return nil, w, h, hp.frameID, false
+	}
+	if img.Stride == w*4 {
+		pix = img.Pix[:w*h*4]
+	} else {
+		// Rows padded with a wider stride: compact them for the wire.
+		hp.rows = hp.rows[:0]
+		for y := 0; y < h; y++ {
+			off := (y-b.Min.Y)*img.Stride + (0-b.Min.X)*4
+			hp.rows = append(hp.rows, img.Pix[off:off+w*4]...)
+		}
+		pix = hp.rows
+	}
+	// The client holds the current frame and an input repainted nothing (a
+	// move over a static area): do not ship the same pixels again.
+	if hp.frameID > 0 && !stale && bytes.Equal(pix, hp.lastPix) {
+		return nil, w, h, hp.frameID, false
+	}
+	if cap(hp.lastPix) < len(pix) {
+		hp.lastPix = make([]byte, len(pix))
+	} else {
+		hp.lastPix = hp.lastPix[:len(pix)]
+	}
+	copy(hp.lastPix, pix)
+	hp.frameID++
+	return pix, w, h, hp.frameID, true
+}
+
+// png serves a frame as PNG: the tool-facing path (screenshots, the page
+// walker, /frame.png in a browser tab).
+func (hp *host) png(since int) (data []byte, raster time.Duration, total time.Duration, id int, ok bool) {
 	hp.mu.Lock()
 	defer hp.mu.Unlock()
 	t0 := time.Now()
-	img := hp.tt.Image()
-	raster := time.Since(t0)
+	pix, w, h, id, ok := hp.rasterLocked(since)
+	if !ok {
+		return nil, 0, 0, id, false
+	}
+	raster = time.Since(t0)
+	img := &image.RGBA{Pix: pix, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}
 	var buf bytes.Buffer
+	// BestSpeed keeps the frame pipeline interactive; the browser UI takes the
+	// raw path, so this one is for tools and needs only to be correct.
 	enc := png.Encoder{CompressionLevel: png.BestSpeed}
 	if err := enc.Encode(&buf, img); err != nil {
 		log.Printf("encode: %v", err)
 	}
 	hp.frames++
-	return buf.Bytes(), raster, time.Since(t0)
+	return buf.Bytes(), raster, time.Since(t0), id, true
+}
+
+// resetFrame forgets the cached frame so the next request always rebuilds it:
+// after a resize, a scale change or a reload the pixels are a different size.
+func (hp *host) resetFrame() {
+	hp.frameID = 0
+	hp.lastPix = hp.lastPix[:0]
+	hp.dirty = true
 }
 
 func (hp *host) do(fn func()) time.Duration {
@@ -180,8 +562,8 @@ func (hp *host) do(fn func()) time.Duration {
 	return time.Since(t0)
 }
 
-// reload re-reads external data (OnReload), rebuilds the view tree, keeps
-// package-level signals: the semi-hot-reload path, no recompile.
+// reload re-reads external data (OnReload) and rebuilds the view tree,
+// keeping package-level signals: the semi-hot-reload path, no recompile.
 func (hp *host) reload() (time.Duration, string) {
 	hp.mu.Lock()
 	defer hp.mu.Unlock()
@@ -190,7 +572,13 @@ func (hp *host) reload() (time.Duration, string) {
 		hp.opt.OnReload()
 	}
 	hp.tt.Close()
-	hp.tt = ui.NewTester(hp.opt.View, hp.w, hp.h)
+	tt, err := newTester(hp.opt.View, hp.w, hp.h)
+	if err != nil {
+		return time.Since(t0), err.Error()
+	}
+	tt.SetScale(hp.scale)
+	hp.tt = tt
+	hp.resetFrame()
 	hp.lastReload = time.Since(t0)
 	hp.reloads++
 	return hp.lastReload, ""
@@ -240,41 +628,106 @@ func (hp *host) statsJSON() string {
 	hp.mu.Lock()
 	defer hp.mu.Unlock()
 	return fmt.Sprintf(
-		`{"reloads":%d,"autoReloads":%d,"lastReloadMs":%.2f,"buildMs":%.2f,"frames":%d,"buildErr":%q}`,
+		`{"reloads":%d,"autoReloads":%d,"lastReloadMs":%.2f,"buildMs":%.2f,"frames":%d,"buildErr":%q,"textInput":%t,"uptime":%.1f,`+
+			`"w":%g,"h":%g,"scale":%g,"frame":%d,"project":%q,"building":%t}`,
 		hp.reloads, hp.autoReloads,
 		float64(hp.lastReload.Microseconds())/1000,
 		float64(hp.buildMs.Microseconds())/1000,
-		hp.frames, hp.buildErr)
+		hp.frames, hp.buildErr, hp.tt.TextInputActive(),
+		time.Since(hp.started).Seconds(),
+		hp.w, hp.h, hp.scale, hp.frameID, hp.opt.Project, hp.building)
 }
 
-// cursor maps the ui cursor shape to a CSS cursor.
-func (hp *host) cursor() string {
+func (hp *host) cursor() string { return hp.doString(hp.tt.Cursor) }
+
+func (hp *host) doString(fn func() string) string {
 	hp.mu.Lock()
 	defer hp.mu.Unlock()
-	switch hp.tt.Cursor() {
-	case s.CursorPointer:
-		return "pointer"
-	case s.CursorText:
-		return "text"
-	case s.CursorMove:
-		return "move"
-	case s.CursorResizeEW:
-		return "ew-resize"
-	case s.CursorResizeNS:
-		return "ns-resize"
-	case s.CursorResizeNWSE:
-		return "nwse-resize"
-	case s.CursorResizeNESW:
-		return "nesw-resize"
-	case s.CursorNotAllowed:
-		return "not-allowed"
-	case s.CursorCrosshair:
-		return "crosshair"
-	case s.CursorGrab, s.CursorGrabbing:
-		return "grab"
-	default:
-		return "default"
+	return fn()
+}
+
+func (hp *host) texts() []string {
+	hp.mu.Lock()
+	defer hp.mu.Unlock()
+	return hp.tt.Texts()
+}
+
+func (hp *host) find(text string) (rect, bool) {
+	hp.mu.Lock()
+	defer hp.mu.Unlock()
+	return hp.tt.Find(text)
+}
+
+// clickText clicks the element labelled text, searching the scrollable lists
+// on screen for it. Long sidebars only expose the rows inside their viewport,
+// so each candidate column is rewound to its top and then scanned one row at
+// a time; the click happens as soon as the target becomes reachable.
+//
+// This is the coordinate-free navigation hook used by tests and by the page
+// walker: "click the row called Table" instead of "click (142, 220)".
+func (hp *host) clickText(text string) (x, y float32, ok bool) {
+	hp.mu.Lock()
+	defer hp.mu.Unlock()
+	// ClickLabel picks a reachable instance: clipped copies of a row are
+	// listed first and have empty rects, so Find would hand back a dead one.
+	if err := hp.tt.ClickLabel(text); err == nil {
+		return 0, 0, true
 	}
+	for _, p := range hp.probePoints() {
+		hp.tt.Scroll(p.X, p.Y, 0, -1e6) // rewind to the top
+		step := hp.scrollStep(p)
+		for i := 0; i < 240; i++ {
+			if err := hp.tt.ClickLabel(text); err == nil {
+				return 0, 0, true
+			}
+			hp.tt.Scroll(p.X, p.Y, 0, step)
+		}
+	}
+	return 0, 0, false
+}
+
+// probePoints are the scroll anchors tried when a label is out of view.
+func (hp *host) probePoints() []struct{ X, Y float32 } {
+	return []struct{ X, Y float32 }{
+		{hp.w * 0.08, hp.h * 0.5}, // a wide sidebar
+		{hp.w * 0.5, hp.h * 0.5},  // the content column
+		{hp.w * 0.92, hp.h * 0.5}, // a right-hand panel
+	}
+}
+
+// scrollStep calibrates the wheel: mygo measures wheel deltas in units that
+// are not always pixels, so one unit is measured against a visible label and
+// then scaled down to roughly one list row.
+func (hp *host) scrollStep(p struct{ X, Y float32 }) float32 {
+	const row = 24 // pixels to move per step: about one compact row
+	fallback := float32(row)
+	ref, refY := "", float32(0)
+	for _, t := range hp.tt.Texts() {
+		if r, ok := hp.tt.Find(t); ok && r.W > 4 && r.H > 4 && r.Y > hp.h*0.25 && r.Y < hp.h*0.75 {
+			ref, refY = t, r.Y
+			break
+		}
+	}
+	if ref == "" {
+		return fallback
+	}
+	hp.tt.Scroll(p.X, p.Y, 0, 1)
+	r, ok := hp.tt.Find(ref)
+	if !ok {
+		return fallback
+	}
+	perUnit := refY - r.Y // pixels moved up by one wheel unit
+	if perUnit <= 0.01 {
+		return fallback
+	}
+	step := row / perUnit
+	if step < 0.05 {
+		step = 0.05
+	}
+	if step > 240 {
+		step = 240
+	}
+	return step
 }
 
 type input struct {
@@ -291,92 +744,45 @@ type input struct {
 	H    float32  `json:"h"`
 }
 
-var namedKeys = map[string]ui.Key{
-	"Enter": ui.KeyEnter, "NumpadEnter": ui.KeyEnter,
-	"Escape": ui.KeyEscape, "Backspace": ui.KeyBackspace,
-	"Tab": ui.KeyTab, "Delete": ui.KeyDelete, "Insert": ui.KeyInsert,
-	"Home": ui.KeyHome, "End": ui.KeyEnd,
-	"PageUp": ui.KeyPageUp, "PageDown": ui.KeyPageDown,
-	"ArrowLeft": ui.KeyLeft, "ArrowRight": ui.KeyRight,
-	"ArrowUp": ui.KeyUp, "ArrowDown": ui.KeyDown,
-	"F1": ui.KeyF1, "F2": ui.KeyF2, "F3": ui.KeyF3, "F4": ui.KeyF4,
-	"F5": ui.KeyF5, "F6": ui.KeyF6, "F7": ui.KeyF7, "F8": ui.KeyF8,
-	"F9": ui.KeyF9, "F10": ui.KeyF10, "F11": ui.KeyF11, "F12": ui.KeyF12,
-	"Minus": ui.KeyMinus, "Equal": ui.KeyEqual,
-	"Comma": ui.KeyComma, "Period": ui.KeyPeriod, "Slash": ui.KeySlash,
-	"Semicolon": ui.KeySemicolon, "Quote": ui.KeyQuote,
-	"BracketLeft": ui.KeyBracketLeft, "BracketRight": ui.KeyBracketRight,
-	"Backslash": ui.KeyBackslash, "Backquote": ui.KeyBackquote,
-	"ContextMenu": ui.KeyContextMenu,
-	" ": ui.KeySpace, "Spacebar": ui.KeySpace,
-}
-
-func modsOf(in input) ui.Modifiers {
-	var m ui.Modifiers
-	for _, mod := range in.Mods {
-		switch mod {
-		case "ctrl":
-			m |= ui.Ctrl
-		case "shift":
-			m |= ui.Shift
-		case "alt":
-			m |= ui.Alt
-		case "meta":
-			m |= ui.Super
-		}
-	}
-	return m
-}
-
 func (hp *host) input(in input) map[string]any {
 	var d time.Duration
 	ignored := false
 	switch in.Kind {
 	case "click":
-		d = hp.do(func() { hp.tt.ClickAt(ui.Point{X: in.X, Y: in.Y}) })
+		d = hp.do(func() { hp.tt.Click(in.X, in.Y) })
 	case "pressedown":
-		d = hp.do(func() { hp.tt.Press(ui.Point{X: in.X, Y: in.Y}, modsOf(in)) })
+		d = hp.do(func() { hp.tt.Press(in.X, in.Y, in.Mods) })
 	case "pressup":
-		d = hp.do(func() { hp.tt.Release(ui.Point{X: in.X, Y: in.Y}) })
+		d = hp.do(func() { hp.tt.Release(in.X, in.Y) })
 	case "move":
-		d = hp.do(func() { hp.tt.MoveTo(ui.Point{X: in.X, Y: in.Y}) })
+		d = hp.do(func() { hp.tt.Move(in.X, in.Y) })
 	case "scroll":
-		d = hp.do(func() { hp.tt.Scroll(ui.Point{X: in.X, Y: in.Y}, in.DX, in.DY) })
+		d = hp.do(func() { hp.tt.Scroll(in.X, in.Y, in.DX, in.DY) })
 	case "type":
 		d = hp.do(func() { hp.tt.Type(in.Text) })
 	case "keydown":
-		k, ok := namedKeys[in.Key]
-		km := modsOf(in)
-		if !ok {
-			if len(in.Key) == 1 && km&(ui.Ctrl|ui.Alt|ui.Super) != 0 {
-				k = ui.Key(in.Key[0])
-			} else if len(in.Key) == 1 {
-				d = hp.do(func() { hp.tt.Type(in.Key) })
-				break
-			} else {
-				ignored = true
-				break
-			}
-		}
-		d = hp.do(func() { hp.tt.KeyPress(km, k) })
+		d = hp.do(func() { ignored = !hp.tt.KeyDown(in.Mods, in.Key) })
 	case "keyup":
-		k, ok := namedKeys[in.Key]
-		if !ok {
-			ignored = true
-			break
-		}
-		d = hp.do(func() { hp.tt.KeyRelease(modsOf(in), k) })
+		d = hp.do(func() { ignored = !hp.tt.KeyUp(in.Key) })
 	case "dark":
 		d = hp.do(func() { hp.tt.SetDark(in.Dark) })
 	case "resize":
 		d = hp.do(func() {
 			hp.tt.Resize(in.W, in.H)
 			hp.w, hp.h = in.W, in.H
+			hp.resetFrame()
 		})
 	case "scale":
-		d = hp.do(func() { hp.tt.SetScale(in.DX) })
+		d = hp.do(func() {
+			hp.tt.SetScale(in.DX)
+			hp.scale = in.DX
+			hp.resetFrame()
+		})
 	default:
 		return map[string]any{"error": "unknown kind " + in.Kind}
 	}
+	hp.mu.Lock()
+	hp.dirty = true
+	hp.mu.Unlock()
 	return map[string]any{"eventMs": float64(d.Microseconds()) / 1000, "ignored": ignored}
 }

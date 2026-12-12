@@ -1,141 +1,322 @@
 package hostlib
 
-// pageHTML is the preview UI served at /.
+// pageHTML is the preview UI served at /. It draws raw RGBA frames into a
+// canvas and forwards pointer, wheel and keyboard input to the host, so the
+// previewed app behaves as it does in a real window: hover highlights, scrolls
+// drag, buttons press. Nothing is simulated in the page itself — the pixels
+// and the reactions both come from the app.
 func pageHTML(title string) string {
 	return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>` + title + `</title>
+<html lang="zh"><head><meta charset="utf-8"><title>` + title + `</title>
 <style>
 :root{color-scheme:dark}
 *{box-sizing:border-box}
-body{margin:0;background:#111114;color:#e6e6ea;font:13px/1.4 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;height:100vh;display:flex;flex-direction:column}
-header{display:flex;align-items:center;gap:14px;padding:10px 14px;border-bottom:1px solid #26262c;background:#17171b}
-.brand{font-weight:600;letter-spacing:.2px}
+body{margin:0;background:#0f0f12;color:#e6e6ea;font:13px/1.4 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;height:100vh;display:flex;flex-direction:column;overflow:hidden}
+header{display:flex;align-items:center;gap:12px;padding:8px 14px;border-bottom:1px solid #26262c;background:#16161a;flex:none}
+.brand{font-weight:600;letter-spacing:.2px;white-space:nowrap}
 .brand span{color:#7c7c86;font-weight:400}
 .spacer{flex:1}
 button,select{background:#222228;color:#e6e6ea;border:1px solid #303038;border-radius:7px;padding:5px 9px;font:inherit;cursor:pointer}
 button:hover{background:#2b2b33}
 button.on{background:#2f6bff;border-color:#2f6bff;color:#fff}
-#meta{color:#8b8b95;font-variant-numeric:tabular-nums}
-#errbar{display:none;background:#3a1418;color:#ff8a8a;border-bottom:1px solid #5d2a2a;padding:8px 14px;font:12px ui-monospace,monospace;white-space:pre-wrap;max-height:120px;overflow:auto}
+#meta{color:#8b8b95;font-variant-numeric:tabular-nums;white-space:nowrap}
+#state{color:#c9a227;white-space:nowrap}
+#state.ready{color:#4c9a5a}
+#errbar{display:none;background:#3a1418;color:#ff8a8a;border-bottom:1px solid #5d2a2a;padding:7px 14px;font:12px ui-monospace,monospace;white-space:pre-wrap;max-height:110px;overflow:auto;flex:none}
 #errbar.on{display:block}
-main{flex:1;display:grid;place-items:center;overflow:auto;padding:24px;background:
-radial-gradient(circle at 50% 0%,#1b1b21,#111114 70%)}
-.frame{position:relative;border-radius:10px;overflow:hidden;box-shadow:0 18px 60px #000a,0 0 0 1px #2c2c34}
-img{display:block;image-rendering:auto}
-footer{padding:8px 14px;border-top:1px solid #26262c;color:#7c7c86;display:flex;gap:16px;background:#17171b}
+main{flex:1;display:grid;place-items:center;overflow:hidden;padding:16px;min-height:0;
+background:radial-gradient(circle at 50% 0%,#1a1a20,#0f0f12 70%)}
+body.one main{overflow:auto;place-items:start center}
+.frame{position:relative;max-width:100%;max-height:100%;border-radius:9px;overflow:hidden;
+box-shadow:0 18px 60px #000a,0 0 0 1px #2c2c34;background:#000;line-height:0}
+body.one .frame{max-width:none;max-height:none}
+canvas{display:block;max-width:100%;max-height:100%;width:auto;height:auto;
+image-rendering:auto;-webkit-user-drag:none;user-select:none;touch-action:none}
+body.one canvas{max-width:none;max-height:none}
+footer{padding:6px 14px;border-top:1px solid #26262c;color:#7c7c86;display:flex;gap:16px;flex:none;background:#16161a}
 kbd{background:#23232a;border:1px solid #34343d;border-bottom-width:2px;border-radius:4px;padding:0 4px;font-size:11px}
+#hint{color:#5d5d66}
 </style></head><body>
 <header>
-  <div class="brand">` + title + ` <span>· mygo native UI, headless</span></div>
+  <div class="brand">` + title + ` <span>· mygo 原生 UI，无窗口预览</span></div>
+  <select id="proj" title="切换到另一个正在预览的项目" hidden></select>
   <div class="spacer"></div>
-  <select id="size">
-    <option value="900x620">Desktop 900×620</option>
-    <option value="1280x800">Wide 1280×800</option>
-    <option value="390x844">Phone 390×844</option>
-    <option value="820x1180">Tablet 820×1180</option>
+  <select id="size" title="窗口尺寸">
+    <option value="app">应用默认</option>
+    <option value="1280x800">桌面 1280×800</option>
+    <option value="1024x720">窄桌面 1024×720</option>
+    <option value="820x1180">平板 820×1180</option>
+    <option value="390x844">手机 390×844</option>
   </select>
-  <button id="theme">Dark</button>
-  <button id="scale">2×</button>
-  <button id="reload">Reload (r)</button>
-  <span id="meta">–</span>
+  <button id="fit" class="on" title="自适应窗口 / 1:1 实际像素">自适应</button>
+  <button id="theme" title="切换明暗">暗色</button>
+  <button id="scale" title="渲染倍率（更清晰但更慢）">1×</button>
+  <button id="reload" title="重新编译并重建界面（r）">重建</button>
+  <span id="state"></span>
+  <span id="meta">连接中…</span>
 </header>
 <div id="errbar"></div>
-<main><div class="frame"><img id="shot" alt="preview"></div></main>
-<footer><span>click / drag / scroll inside the frame</span><span>keyboard goes to the focused control</span><span>rendered by ui.Tester on the CPU</span></footer>
+<main><div class="frame"><canvas id="view"></canvas></div></main>
+<footer><span>点击 / 拖动 / 滚轮 / 键盘都作用于真实控件</span><span id="hint">按 <kbd>r</kbd> 重建视图</span><span id="px"></span></footer>
 <script>
-const shot=document.getElementById('shot'), meta=document.getElementById('meta'),
-      errbar=document.getElementById('errbar');
-let scale=2, dark=false, w=900, h=620, busy=false;
-async function refresh(t0){
-  const r=await fetch('/frame.png?'+Date.now(),{cache:'no-store'});
-  const blob=await r.blob();
-  const url=URL.createObjectURL(blob);
-  const old=shot.src; shot.src=url;
-  shot.onload=()=>{ if(old.startsWith('blob:')) URL.revokeObjectURL(old);
-    shot.style.cursor=r.headers.get('X-Cursor')||'default';
-    const end=performance.now();
-    meta.textContent='frame '+(end-t0).toFixed(0)+'ms · raster '+r.headers.get('X-Raster-Ms')+'ms · png '+r.headers.get('X-Encode-Ms')+'ms';
-    shot.style.width=w+'px'; shot.style.height=h+'px';
-    busy=false; };
+var cvs = document.getElementById('view');
+var ctx = cvs.getContext('2d', {alpha:false});
+var meta = document.getElementById('meta');
+var stateEl = document.getElementById('state');
+var errbar = document.getElementById('errbar');
+var pxinfo = document.getElementById('px');
+var fitBtn = document.getElementById('fit');
+var themeBtn = document.getElementById('theme');
+var scaleBtn = document.getElementById('scale');
+var sizeSel = document.getElementById('size');
+var projSel = document.getElementById('proj');
+
+var W = 0, H = 0;          // app window size in DIPs, from the host
+var appW = 0, appH = 0;    // the size the app asked for (the "application default")
+var frameId = 0;           // last frame we hold
+var dark = false, scale = 1, fit = true, textInput = false;
+var inFlight = false, again = false, lastChange = 0, idleMs = 40;
+
+// ---- input queue -----------------------------------------------------------
+// Pointer moves are coalesced (only the last position matters); every other
+// event is delivered in order. A failed request never wedges the queue.
+var queue = [], pumping = false;
+
+function send(ev) {
+  if (ev.kind === 'move') {
+    for (var i = queue.length - 1; i >= 0; i--) if (queue[i].kind === 'move') queue.splice(i, 1);
+  }
+  queue.push(ev);
+  pump();
 }
-function draw(){ refresh(performance.now()); }
-async function send(body){
-  if(busy) return; busy=true;
-  await fetch('/api/input',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
-  draw();
-}
-async function checkStats(){
+
+async function pump() {
+  if (pumping) return;
+  pumping = true;
   try {
-    const j=await (await fetch('/api/stats',{cache:'no-store'})).json();
-    if(j.buildErr){ errbar.textContent='build error (showing last good build):\n'+j.buildErr; errbar.classList.add('on'); }
+    while (queue.length) {
+      var ev = queue.shift();
+      await fetch('/api/input', {
+        method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(ev)
+      });
+      if (ev.kind === 'resize' || ev.kind === 'scale') await syncStats();
+    }
+  } catch (e) {
+    // A hiccup must not stop the preview: drop the backlog and carry on.
+    queue.length = 0;
+  }
+  pumping = false;
+  tick();
+}
+
+// ---- frames ----------------------------------------------------------------
+// /frame.raw answers 204 when nothing changed since ?since=N, so polling is
+// cheap on an idle UI and instant on a hover.
+async function tick() {
+  if (inFlight) { again = true; return; }
+  inFlight = true;
+  var t0 = performance.now();
+  try {
+    var r = await fetch('/frame.raw?since=' + frameId, {cache: 'no-store'});
+    var id = Number(r.headers.get('X-Frame') || frameId);
+    if (r.status === 200) {
+      var buf = await r.arrayBuffer();
+      var w = Number(r.headers.get('X-W')), h = Number(r.headers.get('X-H'));
+      if (cvs.width !== w || cvs.height !== h) { cvs.width = w; cvs.height = h; }
+      ctx.putImageData(new ImageData(new Uint8ClampedArray(buf), w, h), 0, 0);
+      cvs.style.cursor = r.headers.get('X-Cursor') || 'default';
+      frameId = id;
+      lastChange = performance.now();
+      meta.textContent = '帧 ' + (performance.now() - t0).toFixed(0) + 'ms · #' + frameId;
+      pxinfo.textContent = w + '×' + h + ' px';
+      idleMs = 40;
+    } else if (r.status === 204) {
+      frameId = id || frameId;
+      // Back off while nothing moves: 25 fps while interacting, 8 fps idle.
+      idleMs = (performance.now() - lastChange > 1200) ? 120 : 40;
+    }
+  } catch (e) {
+    idleMs = 300; // host restarting (rebuild); keep trying, slowly
+  }
+  inFlight = false;
+  if (again || queue.length) { again = false; tick(); }
+  else setTimeout(tick, idleMs);
+}
+
+// ---- geometry --------------------------------------------------------------
+function syncStats() {
+  return fetch('/api/stats', {cache: 'no-store'}).then(function (r) { return r.json(); }).then(function (s) {
+    var resized = (W !== s.w || H !== s.h);
+    W = s.w; H = s.h; scale = s.scale || 1;
+    if (!appW) { appW = W; appH = H; }
+    if (resized) {
+      pxinfo.textContent = Math.round(W * scale) + '×' + Math.round(H * scale) + ' px';
+    }
+    sizeSel.options[0].text = '应用默认 ' + Math.round(appW) + '×' + Math.round(appH);
+    scaleBtn.textContent = (scale >= 2 ? '2×' : '1×');
+    scaleBtn.classList.toggle('on', scale >= 2);
+    if (s.buildErr) { errbar.textContent = '编译失败（继续提供上一个可用版本）\n' + s.buildErr; errbar.classList.add('on'); }
     else errbar.classList.remove('on');
-  } catch(e){}
+    if (s.building) { stateEl.textContent = '编译中…'; stateEl.classList.remove('ready'); }
+    else if (s.buildErr) { stateEl.textContent = '有编译错误'; stateEl.classList.remove('ready'); }
+    else { stateEl.textContent = '已就绪'; stateEl.classList.add('ready'); }
+    textInput = !!s.textInput;
+    return s;
+  }).catch(function () {});
 }
-function pos(e){ const r=shot.getBoundingClientRect();
-  return {x:(e.clientX-r.left)/r.width*w, y:(e.clientY-r.top)/r.height*h}; }
-function modsof(e){ const m=[]; if(e.ctrlKey)m.push('ctrl'); if(e.shiftKey)m.push('shift');
-  if(e.altKey)m.push('alt'); if(e.metaKey)m.push('meta'); return m; }
-shot.addEventListener('mousedown',e=>{ const p=pos(e);
-  send({kind:'pressedown',x:p.x,y:p.y,mods:modsof(e)}); });
-window.addEventListener('mouseup',e=>{ const p=pos(e);
-  send({kind:'pressup',x:p.x,y:p.y}); });
-shot.addEventListener('click',e=>{ const p=pos(e);
-  send({kind:'click',x:p.x,y:p.y}); });
-let lastMove=0;
-shot.addEventListener('mousemove',e=>{
-  const now=Date.now(); if(now-lastMove<60) return; lastMove=now;
-  const p=pos(e);
-  send({kind:'move',x:p.x,y:p.y});
-});
-shot.addEventListener('wheel',e=>{
-  const p=pos(e);
-  send({kind:'scroll',x:p.x,y:p.y,dx:e.deltaX,dy:e.deltaY});
+
+// Pointer position in the app's DIP coordinates: the canvas may be scaled to
+// fit the browser window, so always go through its rect.
+function pos(e) {
+  var r = cvs.getBoundingClientRect();
+  // No clamping: a point outside the canvas means "the pointer left the
+  // window", which is what clears a hover or cancels a drag.
+  return {
+    x: (e.clientX - r.left) / r.width * W,
+    y: (e.clientY - r.top) / r.height * H
+  };
+}
+function modsof(e) {
+  var m = [];
+  if (e.ctrlKey) m.push('ctrl');
+  if (e.shiftKey) m.push('shift');
+  if (e.altKey) m.push('alt');
+  if (e.metaKey) m.push('meta');
+  return m;
+}
+
+// One physical click is one press + one release: the host turns a release
+// inside the control into the activation, so a separate click event would
+// activate twice (and make toggles look dead).
+cvs.addEventListener('pointerdown', function (e) {
+  if (e.button !== 0) return;
+  cvs.setPointerCapture(e.pointerId);
+  var p = pos(e);
+  send({kind: 'pressedown', x: p.x, y: p.y, mods: modsof(e)});
   e.preventDefault();
-},{passive:false});
-window.addEventListener('keydown',e=>{
-  const m=modsof(e);
-  if(e.key.length===1&&!e.ctrlKey&&!e.altKey&&!e.metaKey){
-    // r / R reloads only when no modifier and nothing to type into
-    if((e.key==='r'||e.key==='R')&&!hasTextInput()){ doReload(); e.preventDefault(); return; }
-    send({kind:'type',text:e.key}); e.preventDefault(); return;
+});
+cvs.addEventListener('pointerup', function (e) {
+  var p = pos(e);
+  send({kind: 'pressup', x: p.x, y: p.y, mods: modsof(e)});
+  e.preventDefault();
+});
+cvs.addEventListener('pointercancel', function (e) {
+  var p = pos(e);
+  send({kind: 'pressup', x: p.x, y: p.y});
+});
+cvs.addEventListener('pointermove', function (e) {
+  var p = pos(e);
+  send({kind: 'move', x: p.x, y: p.y});
+});
+cvs.addEventListener('pointerleave', function () {
+  // Park the pointer off-canvas so hover styles clear, as leaving a window does.
+  send({kind: 'move', x: -1, y: -1});
+});
+cvs.addEventListener('wheel', function (e) {
+  var p = pos(e);
+  send({kind: 'scroll', x: p.x, y: p.y, dx: e.deltaX, dy: e.deltaY});
+  e.preventDefault();
+}, {passive: false});
+
+// ---- keyboard --------------------------------------------------------------
+var NAMED = ['Enter','Escape','Backspace','Delete','Insert','Tab','Home','End','PageUp','PageDown',
+             'ArrowLeft','ArrowRight','ArrowUp','ArrowDown',
+             'F1','F2','F3','F4','F5','F6','F7','F8','F9','F10','F11','F12'];
+window.addEventListener('keydown', function (e) {
+  var m = modsof(e);
+  if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    if ((e.key === 'r' || e.key === 'R') && !textInput) { doReload(); e.preventDefault(); return; }
+    send({kind: 'type', text: e.key});
+    e.preventDefault();
+    return;
   }
-  if(e.key==='Backspace'||e.key==='Delete'||e.key==='Enter'||e.key==='Escape'||e.key==='Tab'||
-     e.key==='Home'||e.key==='End'||e.key==='PageUp'||e.key==='PageDown'||e.key.startsWith('Arrow')||
-     /^F\d{1,2}$/.test(e.key)){
-    send({kind:'keydown',key:e.key,mods:m}); e.preventDefault(); return;
-  }
-  if((e.ctrlKey||e.metaKey)&&e.key.length===1){
-    send({kind:'keydown',key:e.key.toUpperCase(),mods:m}); e.preventDefault();
+  if (NAMED.indexOf(e.key) >= 0) { send({kind: 'keydown', key: e.key, mods: m}); e.preventDefault(); return; }
+  if ((e.ctrlKey || e.metaKey) && e.key.length === 1) {
+    send({kind: 'keydown', key: e.key.toUpperCase(), mods: m});
+    e.preventDefault();
   }
 });
-window.addEventListener('keyup',e=>{
-  if(e.key.length===1&&!e.ctrlKey&&!e.altKey&&!e.metaKey) return;
-  send({kind:'keyup',key:e.key,mods:modsof(e)});
+window.addEventListener('keyup', function (e) {
+  if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) return;
+  if (NAMED.indexOf(e.key) >= 0 || e.key.length === 1) send({kind: 'keyup', key: e.key, mods: modsof(e)});
 });
-// does the previewed UI have a focused text input? then r types, not reloads
-let hasText=false;
-async function probeTextInput(){
-  try{
-    const j=await (await fetch('/api/stats',{cache:'no-store'})).json();
-    hasText=!!j.textInput;
-  }catch(e){}
+
+// ---- toolbar ---------------------------------------------------------------
+// The reload button (and r) asks the tool to recompile. The tool decides:
+// sources unchanged -> in-place rebuild (milliseconds, keeps state); changed ->
+// full recompile and swap, which is what actually shows new text in code.
+function doReload() {
+  stateEl.textContent = '重建中…';
+  stateEl.classList.remove('ready');
+  fetch('/api/rebuild', {method: 'POST'}).then(function (r) { return r.json(); }).then(function (j) {
+    if (!j.ok) { stateEl.textContent = j.reason || '无法重建'; return; }
+    // Poll until the tool clears the building flag.
+    var tries = 0;
+    var wait = setInterval(function () {
+      tries++;
+      syncStats();
+      if (tries > 120) clearInterval(wait);
+    }, 250);
+  }).catch(function () { stateEl.textContent = '重建请求失败'; });
 }
-function doReload(){ fetch('/api/reload',{method:'POST'}).then(()=>{checkStats();draw();}); }
-document.getElementById('reload').onclick=doReload;
-document.getElementById('size').onchange=e=>{
-  const [nw,nh]=e.target.value.split('x').map(Number); w=nw; h=nh;
-  send({kind:'resize',w,h});
+document.getElementById('reload').onclick = doReload;
+
+sizeSel.onchange = function (e) {
+  var v = e.target.value;
+  if (v === 'app') { send({kind: 'resize', w: appW || W, h: appH || H}); return; }
+  var p = v.split('x');
+  send({kind: 'resize', w: Number(p[0]), h: Number(p[1])});
 };
-document.getElementById('theme').onclick=e=>{
-  dark=!dark; e.target.textContent=dark?'Light':'Dark'; e.target.classList.toggle('on',dark);
-  send({kind:'dark',dark});
+themeBtn.onclick = function () {
+  dark = !dark;
+  themeBtn.textContent = dark ? '亮色' : '暗色';
+  themeBtn.classList.toggle('on', dark);
+  send({kind: 'dark', dark: dark});
 };
-document.getElementById('scale').onclick=e=>{
-  scale=scale===2?1:2; e.target.textContent=scale+'×';
-  send({kind:'scale',dx:scale});
+scaleBtn.onclick = function () {
+  scale = scale >= 2 ? 1 : 2;
+  scaleBtn.textContent = scale >= 2 ? '2×' : '1×';
+  scaleBtn.classList.toggle('on', scale >= 2);
+  send({kind: 'scale', dx: scale});
 };
-setInterval(checkStats, 1000);
-setInterval(probeTextInput, 2000);
-checkStats(); probeTextInput(); draw();
+fitBtn.onclick = function () {
+  fit = !fit;
+  document.body.classList.toggle('one', !fit);
+  fitBtn.textContent = fit ? '自适应' : '1:1';
+  fitBtn.classList.toggle('on', fit);
+};
+
+// ---- project switcher ------------------------------------------------------
+// Every running preview registers itself; this page lists the siblings so a
+// workspace of several projects stays one click apart. Switching navigates to
+// that preview's own address — each project keeps its own state and build.
+var projSig = '';
+async function loadProjects() {
+  try {
+    var j = await (await fetch('/api/workspace', {cache: 'no-store'})).json();
+    var list = j.entries || [];
+    var sig = list.map(function (e) { return e.id + e.pid; }).join(',');
+    if (list.length < 2) { projSel.hidden = true; projSig = sig; return; }
+    if (sig === projSig && !projSel.hidden) return;  // nothing changed: keep the open menu
+    projSig = sig;
+    projSel.innerHTML = '';
+    for (var i = 0; i < list.length; i++) {
+      var e = list[i];
+      var o = document.createElement('option');
+      o.value = e.url;
+      o.textContent = e.project + (e.current ? '（当前）' : '');
+      if (e.current) o.selected = true;
+      projSel.appendChild(o);
+    }
+    projSel.hidden = false;
+  } catch (err) { /* registry unavailable: keep the plain title */ }
+}
+projSel.onchange = function () { if (projSel.value) location.href = projSel.value; };
+
+// ---- boot ------------------------------------------------------------------
+syncStats().then(function () { tick(); setInterval(syncStats, 1000); });
+loadProjects();
+setInterval(loadProjects, 5000);
+window.addEventListener('resize', function () { /* CSS keeps it fitted */ });
 </script></body></html>`
 }

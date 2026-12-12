@@ -1,0 +1,12 @@
+2026/12/12 21:51:48 process [github.com/egoist/mygo]
+2026/12/12 21:52:06 skip typeparam type github.com/egoist/mygo.Channel[T any] struct{c *github.com/egoist/mygo.channel}
+2026/12/12 21:52:06 skip typeparam type github.com/egoist/mygo.Document[T any] struct{github.com/egoist/mygo.docBase; ds *github.com/egoist/mygo.Documents[T]; content T; saved T; savedKnown bool}
+2026/12/12 21:52:06 skip typeparam type github.com/egoist/mygo.DocumentService[T any] struct{ds *github.com/egoist/mygo.Documents[T]}
+2026/12/12 21:52:06 skip typeparam type github.com/egoist/mygo.Documents[T any] struct{kind *github.com/egoist/mygo.docKind; opts github.com/egoist/mygo.DocumentsOptions[T]}
+2026/12/12 21:52:06 skip typeparam type github.com/egoist/mygo.DocumentsOptions[T any] struct{Types []github.com/egoist/mygo.DocumentType; New func() T; Read func(r io.Reader) (T, error); Write func(w io.Writer, content T) error; Snapshot func(content T) T; Equal func(a T, b T) bool; Window func(doc *github.com/egoist/mygo.Document[T]) *github.com/egoist/mygo.Window; Autosave github.com/egoist/mygo.Autosave; AutosaveDelay time.Duration; AskOnQuit bool; NoUntitled bool}
+2026/12/12 21:52:06 skip typeparam func github.com/egoist/mygo.EvalAs[T any](p *github.com/egoist/mygo.Page, code string) (T, error)
+2026/12/12 21:52:06 skip typeparam type github.com/egoist/mygo.Event[T any] struct{name string}
+2026/12/12 21:52:06 skip typeparam func github.com/egoist/mygo.NewDocuments[T any](opts github.com/egoist/mygo.DocumentsOptions[T]) *github.com/egoist/mygo.Documents[T]
+2026/12/12 21:52:06 skip typeparam func github.com/egoist/mygo.NewEvent[T any](name string) *github.com/egoist/mygo.Event[T]
+2026/12/12 21:52:06 skip typeparam type github.com/egoist/mygo.Source[T any] struct{s *github.com/egoist/mygo.source}
+2026/12/12 21:52:06 export github.com/egoist/mygo: stdout

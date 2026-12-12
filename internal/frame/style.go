@@ -1,0 +1,487 @@
+package frame
+
+// style.go: Element methods → CSS.
+//
+// mygo's Element API (356 methods) mirrors CSS properties; the table below
+// maps the ones that shape a wireframe. Methods not in the table are counted
+// in Stats.Unknown so coverage stays honest.
+
+import (
+	"fmt"
+	"go/ast"
+	"go/constant"
+	"go/token"
+	"go/types"
+	"strings"
+)
+
+// styleCSS translates one builder-method call into CSS declarations.
+func styleCSS(method string, args []ast.Expr, sc *scope, w *walker) (map[string]string, bool) {
+	arg := func(i int) (string, bool) {
+		if i < len(args) {
+			if v, ok := evalExpr(args[i], sc, w); ok {
+				return v, true
+			}
+			return "", false
+		}
+		return "", false
+	}
+	has := len(args) > 0
+	m := map[string]string{}
+	switch method {
+	case "Gap":
+		if v, ok := arg(0); ok && has {
+			m["gap"] = px(v)
+		}
+	case "GapX":
+		if v, ok := arg(0); ok && has {
+			m["column-gap"] = px(v)
+		}
+	case "GapY":
+		if v, ok := arg(0); ok && has {
+			m["row-gap"] = px(v)
+		}
+	case "Padding":
+		m["padding"] = paddingOf(args, sc, w)
+	case "PaddingX":
+		if v, ok := arg(0); ok && has {
+			m["padding-left"], m["padding-right"] = px(v), px(v)
+		}
+	case "PaddingY":
+		if v, ok := arg(0); ok && has {
+			m["padding-top"], m["padding-bottom"] = px(v), px(v)
+		}
+	case "PaddingTop", "PaddingBottom", "PaddingLeft", "PaddingRight",
+		"PaddingStart", "PaddingEnd":
+		if v, ok := arg(0); ok && has {
+			m[prop(method)] = px(v)
+		}
+	case "Margin":
+		m["margin"] = paddingOf(args, sc, w)
+	case "MarginX":
+		if v, ok := arg(0); ok && has {
+			m["margin-left"], m["margin-right"] = px(v), px(v)
+		}
+	case "MarginY":
+		if v, ok := arg(0); ok && has {
+			m["margin-top"], m["margin-bottom"] = px(v), px(v)
+		}
+	case "MarginTop", "MarginBottom", "MarginLeft", "MarginRight",
+		"MarginStart", "MarginEnd":
+		if v, ok := arg(0); ok && has {
+			m[prop(method)] = px(v)
+		}
+	case "AlignItems":
+		if v, ok := enumArg(args, 0, sc, w); ok {
+			m["align-items"] = flexValue(v)
+		}
+	case "AlignSelf":
+		if v, ok := enumArg(args, 0, sc, w); ok {
+			m["align-self"] = flexValue(v)
+		}
+	case "AlignContent":
+		if v, ok := arg(0); ok && has {
+			m["align-content"] = flexValue(v)
+		}
+	case "Justify":
+		if v, ok := enumArg(args, 0, sc, w); ok {
+			m["justify-content"] = flexValue(v)
+		}
+	case "JustifySelf":
+		if v, ok := arg(0); ok && has {
+			m["justify-self"] = flexValue(v)
+		}
+	case "Wrap":
+		m["flex-wrap"] = "wrap"
+	case "NoWrap":
+		m["flex-wrap"] = "nowrap"
+	case "WrapReverse":
+		m["flex-wrap"] = "wrap-reverse"
+	case "Reverse":
+		m["flex-direction"] = "row-reverse"
+	case "Vertical":
+		m["flex-direction"] = "column"
+	case "Row":
+		m["flex-direction"] = "row"
+	case "FillWidth":
+		m["width"] = "100%"
+	case "FillHeight":
+		m["height"] = "100%"
+	case "Fill":
+		m["flex"] = "1"
+	case "FillEqually":
+		m["flex"] = "1 1 0"
+	case "Grow":
+		if v, ok := arg(0); ok && has {
+			m["flex-grow"] = v
+		} else {
+			m["flex-grow"] = "1"
+		}
+	case "Shrink":
+		if v, ok := arg(0); ok && has {
+			m["flex-shrink"] = v
+		}
+	case "Basis":
+		if v, ok := arg(0); ok && has {
+			m["flex-basis"] = px(v)
+		}
+	case "Width", "Height", "MinWidth", "MinHeight", "MaxWidth", "MaxHeight":
+		if v, ok := arg(0); ok && has {
+			m[prop(method)] = px(v)
+		}
+	case "WidthPercent", "HeightPercent", "MaxWidthPercent", "MaxHeightPercent",
+		"MinWidthPercent", "MinHeightPercent":
+		if v, ok := arg(0); ok && has {
+			m[prop(method)] = pct(v)
+		}
+	case "Top", "Left", "Right", "Bottom":
+		if v, ok := arg(0); ok && has {
+			m[strings.ToLower(method)] = px(v)
+		}
+	case "Size":
+		if len(args) >= 2 {
+			if w1, ok1 := evalExpr(args[0], sc, w); ok1 {
+				if h1, ok2 := evalExpr(args[1], sc, w); ok2 {
+					m["width"], m["height"] = px(w1), px(h1)
+				}
+			}
+		}
+	case "Radius":
+		if v, ok := arg(0); ok && has {
+			m["border-radius"] = px(v)
+		}
+	case "TextColor":
+		if v, ok := arg(0); ok && has {
+			m["color"] = color(v)
+		}
+	case "Background":
+		if v, ok := arg(0); ok && has {
+			m["background"] = color(v)
+		}
+	case "FontSize":
+		if v, ok := arg(0); ok && has {
+			m["font-size"] = px(v)
+		}
+	case "FontWeight":
+		if v, ok := arg(0); ok && has {
+			m["font-weight"] = v
+		}
+	case "Bold":
+		m["font-weight"] = "600"
+	case "Italic":
+		m["font-style"] = "italic"
+	case "Underline":
+		m["text-decoration"] = "underline"
+	case "Strikethrough":
+		m["text-decoration"] = "line-through"
+	case "TextAlign":
+		if v, ok := arg(0); ok && has {
+			m["text-align"] = strings.ToLower(v)
+		}
+	case "LetterSpacing":
+		if v, ok := arg(0); ok && has {
+			m["letter-spacing"] = px(v)
+		}
+	case "LineHeight", "FixedLineHeight":
+		if v, ok := arg(0); ok && has {
+			m["line-height"] = px(v)
+		}
+	case "SingleLine":
+		m["white-space"] = "nowrap"
+	case "MaxLines":
+		m["display"] = "-webkit-box"
+		m["-webkit-line-clamp"] = "2"
+	case "Opacity":
+		if v, ok := arg(0); ok && has {
+			m["opacity"] = v
+		}
+	case "ZIndex":
+		if v, ok := arg(0); ok && has {
+			m["z-index"] = v
+		}
+	case "Shadow":
+		m["box-shadow"] = "0 2px 8px rgba(0,0,0,.15)"
+	case "NoShadow":
+		m["box-shadow"] = "none"
+	case "Border":
+		m["border"] = "1px solid var(--border)"
+	case "BorderWidth":
+		if v, ok := arg(0); ok && has {
+			m["border-width"] = px(v)
+		}
+	case "BorderColor":
+		if v, ok := arg(0); ok && has {
+			m["border-color"] = color(v)
+		}
+	case "BorderStyle":
+		if v, ok := arg(0); ok && has {
+			m["border-style"] = strings.ToLower(v)
+		}
+	case "Overflow":
+		if v, ok := arg(0); ok && has {
+			m["overflow"] = strings.ToLower(v)
+		}
+	case "Cursor":
+		if v, ok := arg(0); ok && has {
+			m["cursor"] = strings.ToLower(v)
+		}
+	case "Hidden", "Invisible":
+		m["visibility"] = "hidden"
+	case "Display": // not in the API list but harmless
+		if v, ok := arg(0); ok && has {
+			m["display"] = strings.ToLower(v)
+		}
+	default:
+		return nil, false
+	}
+	return m, true
+}
+
+func prop(method string) string {
+	s := kebab(method)
+	return s
+}
+
+func kebab(s string) string {
+	var b strings.Builder
+	for i, c := range s {
+		if c >= 'A' && c <= 'Z' {
+			if i > 0 {
+				b.WriteByte('-')
+			}
+			b.WriteRune(c - 'A' + 'a')
+		} else {
+			b.WriteRune(c)
+		}
+	}
+	return b.String()
+}
+
+func px(v string) string {
+	if v == "" {
+		return ""
+	}
+	if strings.HasSuffix(v, "px") || strings.HasSuffix(v, "%") || strings.Contains(v, "calc") {
+		return v
+	}
+	return v + "px"
+}
+
+func pct(v string) string {
+	if strings.HasSuffix(v, "%") {
+		return v
+	}
+	return v + "%"
+}
+
+func color(v string) string {
+	if strings.HasPrefix(v, "#") || strings.HasPrefix(v, "rgb") || strings.HasPrefix(v, "var(") {
+		return v
+	}
+	return v
+}
+
+func flexValue(v string) string {
+	switch strings.ToLower(v) {
+	case "center":
+		return "center"
+	case "start":
+		return "flex-start"
+	case "end":
+		return "flex-end"
+	case "baseline":
+		return "baseline"
+	case "spacebetween", "space-between":
+		return "space-between"
+	default:
+		return strings.ToLower(v)
+	}
+}
+
+// enumArg resolves alignment/enum arguments by identifier name first —
+// ui.Center may be a typed constant whose *value* (1) is meaningless in CSS.
+func enumArg(args []ast.Expr, i int, sc *scope, w *walker) (string, bool) {
+	if i < len(args) {
+		switch x := args[i].(type) {
+		case *ast.Ident:
+			if v, ok2 := enumName(x.Name); ok2 {
+				return v, true
+			}
+		case *ast.SelectorExpr:
+			if v, ok2 := enumName(x.Sel.Name); ok2 {
+				return v, true
+			}
+		}
+		return evalExpr(args[i], sc, w)
+	}
+	return "", false
+}
+
+func arg(args []ast.Expr, i int) ast.Expr {
+	if i < len(args) {
+		return args[i]
+	}
+	return nil
+}
+
+func enumName(n string) (string, bool) {
+	switch n {
+	case "Center":
+		return "center", true
+	case "Start", "Left":
+		return "flex-start", true
+	case "End", "Right":
+		return "flex-end", true
+	case "Baseline":
+		return "baseline", true
+	case "Stretch":
+		return "stretch", true
+	case "SpaceBetween":
+		return "space-between", true
+	case "SpaceAround":
+		return "space-around", true
+	}
+	return "", false
+}
+
+func paddingOf(args []ast.Expr, sc *scope, w *walker) string {
+	vals := make([]string, 0, len(args))
+	for _, a := range args {
+		if v, ok := evalExpr(a, sc, w); ok {
+			vals = append(vals, px(v))
+		}
+	}
+	switch len(vals) {
+	case 1:
+		return vals[0]
+	case 2:
+		return vals[0] + " " + vals[1]
+	case 4:
+		return strings.Join(vals, " ")
+	default:
+		if len(vals) > 0 {
+			return vals[0]
+		}
+	}
+	return ""
+}
+
+// evalExpr evaluates the constant-ish expressions view code actually uses.
+func evalExpr(e ast.Expr, sc *scope, w *walker) (string, bool) {
+	if e == nil {
+		return "", false
+	}
+	switch x := e.(type) {
+	case *ast.BasicLit:
+		switch x.Kind {
+		case token.STRING:
+			return strings.Trim(x.Value, "\"`"), true
+		case token.INT, token.FLOAT:
+			return x.Value, true
+		}
+	case *ast.ParenExpr:
+		return evalExpr(x.X, sc, w)
+	case *ast.Ident:
+		if x.Name == "true" {
+			return "true", true
+		}
+		if x.Name == "false" {
+			return "false", true
+		}
+		if sc != nil && sc.pkg != nil && sc.pkg.TypesInfo != nil {
+			if obj, ok := sc.pkg.TypesInfo.Uses[x]; ok {
+				if c, ok := obj.(*types.Const); ok {
+					return constString(c.Val()), true
+				}
+			}
+		}
+	case *ast.BinaryExpr:
+		if x.Op == token.ADD {
+			la, aok := evalExpr(x.X, sc, w)
+			ra, rok := evalExpr(x.Y, sc, w)
+			if aok && rok {
+				return la + ra, true
+			}
+		}
+	case *ast.CallExpr:
+		// Theme helpers: Space(n) → n*4px; sizes are pure arithmetic.
+		if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
+			if sel.Sel.Name == "Space" {
+				if v, ok := evalExpr(arg0(x), sc, w); ok {
+					return mul(v, "4"), true
+				}
+			}
+			// c.Theme().Primary → theme palette
+			if inner, ok2 := sel.X.(*ast.CallExpr); ok2 {
+				if tsel, ok3 := inner.Fun.(*ast.SelectorExpr); ok3 && tsel.Sel.Name == "Theme" {
+					if v, ok4 := palette(sel.Sel.Name); ok4 {
+						return v, true
+					}
+				}
+			}
+		}
+		// fmt.Sprintf with all-literal args
+		if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Sprintf" {
+			var parts []string
+			for _, a := range x.Args {
+				if v, ok := evalExpr(a, sc, w); ok {
+					parts = append(parts, v)
+				} else {
+					return "", false
+				}
+			}
+			if len(parts) >= 1 {
+				f := parts[0]
+				for _, s := range parts[1:] {
+					i := strings.IndexAny(f, "%v%s%d")
+					if i < 0 {
+						break
+					}
+					f = f[:i] + s + f[i+2:]
+				}
+				return f, true
+			}
+		}
+	case *ast.SelectorExpr:
+		if sc != nil && sc.pkg != nil && sc.pkg.TypesInfo != nil {
+			if obj, ok := sc.pkg.TypesInfo.Uses[x.Sel]; ok {
+				if c, ok := obj.(*types.Const); ok {
+					return constString(c.Val()), true
+				}
+			}
+		}
+		if v, ok := palette(x.Sel.Name); ok {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+func arg0(call *ast.CallExpr) ast.Expr {
+	if len(call.Args) > 0 {
+		return call.Args[0]
+	}
+	return nil
+}
+
+// mul returns a*b as a decimal string (used by Space(n)=n*Spacing).
+func mul(a, b string) string {
+	var na, nb float64
+	fmt.Sscan(a, &na)
+	fmt.Sscan(b, &nb)
+	r := na * nb
+	if r == float64(int(r)) {
+		return fmt.Sprintf("%d", int(r))
+	}
+	return fmt.Sprintf("%.2f", r)
+}
+
+func constString(v constant.Value) string {
+	if v == nil || v.Kind() == constant.Unknown {
+		return ""
+	}
+	if v.Kind() == constant.String {
+		return constant.StringVal(v)
+	}
+	return v.ExactString()
+}

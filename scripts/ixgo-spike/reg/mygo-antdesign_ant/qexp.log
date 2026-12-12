@@ -1,0 +1,7 @@
+2026/12/12 21:54:25 process [github.com/lishuangquan1987/mygo-antdesign/ant]
+2026/12/12 21:54:45 skip typeparam func github.com/lishuangquan1987/mygo-antdesign/ant.Radio[T comparable](c *github.com/egoist/mygo/ui.Context, selected *T, value T, label string, opts ...github.com/lishuangquan1987/mygo-antdesign/ant.ControlOption) github.com/egoist/mygo/ui.Element
+2026/12/12 21:54:45 skip typeparam type github.com/lishuangquan1987/mygo-antdesign/ant.SelectItem[T any] struct{Label string; Value T}
+2026/12/12 21:54:45 skip typeparam func github.com/lishuangquan1987/mygo-antdesign/ant.SelectOf[T comparable](c *github.com/egoist/mygo/ui.Context, selected *T, items []github.com/lishuangquan1987/mygo-antdesign/ant.SelectItem[T], opts ...github.com/lishuangquan1987/mygo-antdesign/ant.ControlOption) github.com/egoist/mygo/ui.Element
+2026/12/12 21:54:45 skip typeparam func github.com/lishuangquan1987/mygo-antdesign/ant.TableOf[T any](c *github.com/egoist/mygo/ui.Context, columns []github.com/lishuangquan1987/mygo-antdesign/ant.TableColumn, rows []github.com/lishuangquan1987/mygo-antdesign/ant.TableRow[T], opts ...github.com/lishuangquan1987/mygo-antdesign/ant.TableOption) github.com/egoist/mygo/ui.Element
+2026/12/12 21:54:45 skip typeparam type github.com/lishuangquan1987/mygo-antdesign/ant.TableRow[T any] struct{Key string; Cells []string; Value T}
+2026/12/12 21:54:45 export github.com/lishuangquan1987/mygo-antdesign/ant: stdout

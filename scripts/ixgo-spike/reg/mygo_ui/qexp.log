@@ -1,0 +1,15 @@
+2026/12/12 21:52:22 process [github.com/egoist/mygo/ui]
+2026/12/12 21:52:35 skip typeparam func github.com/egoist/mygo/ui.DragOver[T any](e github.com/egoist/mygo/ui.Element) (T, bool)
+2026/12/12 21:52:35 skip typeparam func github.com/egoist/mygo/ui.Drop[T any](e github.com/egoist/mygo/ui.Element) (T, bool)
+2026/12/12 21:52:35 skip typeparam func github.com/egoist/mygo/ui.FocusedValue[T comparable](c *github.com/egoist/mygo/ui.Context, field *T) T
+2026/12/12 21:52:35 skip typeparam func github.com/egoist/mygo/ui.Local[T any](e github.com/egoist/mygo/ui.Element, key any, init func() T) *T
+2026/12/12 21:52:35 skip typeparam func github.com/egoist/mygo/ui.Outline[K comparable](c *github.com/egoist/mygo/ui.Context, s *github.com/egoist/mygo/ui.OutlineState[K], roots []K, children func(arg0 K) []K, row func(item K)) github.com/egoist/mygo/ui.Element
+2026/12/12 21:52:35 skip typeparam type github.com/egoist/mygo/ui.OutlineState[K comparable] struct{List github.com/egoist/mygo/ui.ListState; Open github.com/egoist/mygo/ui.Selection[K]; Indent float32; Prefix func(r github.com/egoist/mygo/ui.OutlineRow); Generation uint64; rows []github.com/egoist/mygo/ui.outlineRow[K]; children func(K) []K; madeGen uint64; madeOpen uint64; madeFrom []K}
+2026/12/12 21:52:35 skip typeparam func github.com/egoist/mygo/ui.OutlineTable[K comparable](c *github.com/egoist/mygo/ui.Context, s *github.com/egoist/mygo/ui.OutlineState[K], columns []github.com/egoist/mygo/ui.TableColumn, roots []K, children func(arg0 K) []K, cell func(item K, col int)) github.com/egoist/mygo/ui.Element
+2026/12/12 21:52:35 skip typeparam func github.com/egoist/mygo/ui.Radio[T comparable](c *github.com/egoist/mygo/ui.Context, selected *T, value T, label string) github.com/egoist/mygo/ui.Element
+2026/12/12 21:52:35 skip typeparam func github.com/egoist/mygo/ui.RadioBase[T comparable](c *github.com/egoist/mygo/ui.Context, selected *T, value T) github.com/egoist/mygo/ui.Element
+2026/12/12 21:52:35 skip typeparam func github.com/egoist/mygo/ui.SelectBase[T comparable](c *github.com/egoist/mygo/ui.Context, selected *T) github.com/egoist/mygo/ui.SelectParts[T]
+2026/12/12 21:52:35 skip typeparam func github.com/egoist/mygo/ui.SelectBaseOpen[T comparable](c *github.com/egoist/mygo/ui.Context, selected *T, open *bool) github.com/egoist/mygo/ui.SelectParts[T]
+2026/12/12 21:52:35 skip typeparam type github.com/egoist/mygo/ui.SelectParts[T comparable] struct{Trigger github.com/egoist/mygo/ui.Element; part uint32}
+2026/12/12 21:52:35 skip typeparam type github.com/egoist/mygo/ui.Selection[K comparable] struct{keys map[K]struct{}; stamp uint64}
+2026/12/12 21:52:35 export github.com/egoist/mygo/ui: stdout
