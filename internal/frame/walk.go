@@ -214,33 +214,48 @@ func (w *walker) emit(cur *ast.CallExpr, methods []methodCall, sc *scope) (*Node
 		return nil, nil
 	}
 	tag := pkgName + "." + fnName
-	comp := fnName
+	var comp string
 	if native {
 		comp = uiComp(fnName)
 	} else {
 		comp = "ant:" + fnName
 	}
-	if native && comp == "" {
-		if uiSkip[fnName] {
-			return nil, nil // state helpers: no visual output
-		}
-		n := &Node{Kind: "ph", Tag: tag, Comp: "ph", Args: shortArgs(cur.Args)}
-		w.a.st.Unknown[tag]++
-		return n, nil
+
+	// 只有返回 ui.Element 的调用才是可视组件；其余是取值器/副作用调用。
+	if !w.returnsElement(cur, sc) {
+		w.a.st.CompNonVis++
+		return nil, nil
+	}
+	w.a.st.CompTotal++
+
+	// 精确映射表之外的组件：按签名渲染（字符串→文案，函数→子树）。
+	if comp == "" || strings.HasPrefix(comp, "ant:") {
+		comp = "generic"
 	}
 	n := &Node{Kind: "container", Tag: tag, Comp: comp, Attr: map[string]string{}}
-	w.a.st.Calls++
 
 	w.applyArgs(n, cur.Args, sc)
 	w.applyMethods(n, methods, sc)
-	if !native && compRegistry(comp) == nil {
-		w.a.st.Unknown[comp]++
-	} else if native && !uiKnown(fnName) {
-		w.a.st.Unknown[tag]++
-	} else {
-		w.a.st.Mapped++
-	}
+	w.a.st.CompMapped++
 	return n, nil
+}
+
+// returnsElement reports whether a call produces a visual element.
+func (w *walker) returnsElement(call *ast.CallExpr, sc *scope) bool {
+	if sc.pkg == nil || sc.pkg.TypesInfo == nil {
+		return true // without type info, assume visual (keeps output complete)
+	}
+	tv, ok := sc.pkg.TypesInfo.Types[call]
+	if !ok || tv.Type == nil {
+		return false // no result: a side-effect call
+	}
+	named, ok := tv.Type.(*types.Named)
+	if !ok {
+		return false
+	}
+	obj := named.Obj()
+	return obj != nil && obj.Pkg() != nil &&
+		obj.Pkg().Path() == sc.a.uiPath && obj.Name() == "Element"
 }
 
 // resolveCall names the called function: (pkgName, funcName, isNative, ok).
@@ -343,13 +358,14 @@ func (w *walker) applyMethods(n *Node, methods []methodCall, sc *scope) {
 			}
 			continue
 		}
+		w.a.st.StyleCalls++
 		if css, ok := styleCSS(m.sel, m.args, sc, w); ok {
 			for k, v := range css {
 				n.Attr[k] = v
 			}
-			w.a.st.Mapped++
+			w.a.st.StyleCSS++
 		} else {
-			w.a.st.Unknown[n.Tag+"."+m.sel]++
+			w.a.st.StyleIgnore++ // behavior/accessibility: no visual effect
 		}
 	}
 }

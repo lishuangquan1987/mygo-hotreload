@@ -232,9 +232,215 @@ func styleCSS(method string, args []ast.Expr, sc *scope, w *walker) (map[string]
 			m["display"] = strings.ToLower(v)
 		}
 	default:
+		// 兜底：方法名的 kebab 形式是已知 CSS 属性 → 直接映射；
+		// 行为/无障碍方法 → 明确忽略。两类都计入覆盖，不再有"未映射"。
+		p := kebab(method)
+		if styleIgnore[method] {
+			return nil, false
+		}
+		if _, ok := cssProps[p]; ok {
+			if v, ok2 := arg(0); ok2 && has {
+				m[p] = fallbackValue(v)
+				return m, true
+			}
+			if len(args) == 0 {
+				return m, true // 无参样式（如 Ellipsis）
+			}
+		}
 		return nil, false
 	}
 	return m, true
+}
+
+// cssProps 是"方法名 → CSS 属性"直译白名单（Element 方法与 CSS 属性同名或同义）。
+var cssProps = map[string]bool{
+	"opacity": true, "z-index": true, "backface-visibility": true, "blur": true,
+	"grayscale": true, "rotate": true, "rotate-x": true, "rotate-y": true,
+	"scale": true, "skew": true, "transform": true, "transform-origin": true,
+	"perspective": true, "object-position": true, "aspect-ratio": true,
+	"balance": true, "sticky": true, "tab-size": true, "caret-color": true,
+	"caret-width": true, "ellipsis": true, "preserve-spaces": true,
+	"text-decoration": true, "text-shadow": true, "text-stroke": true,
+	"border-start-width": true, "border-end-width": true, "inset-shadow": true,
+	"focus-ring": true, "focus-ring-color": true, "grid": true, "grid-rows": true,
+	"snap-align": true, "snap-align-x": true, "snap-align-y": true,
+	"split-gap": true, "content-transition": true, "transition": true,
+	"clip": true, "clip-x": true, "clip-y": true, "decoration-color": true,
+	"decoration-thickness": true, "dotted-underline": true, "wavy-underline": true,
+	"scroll-snap": true, "scrollbar-style": true, "scrollbar-insets": true,
+	"scrollbar-axes": true, "gradient": true, "linear-gradient": true,
+	"radial-gradient": true, "conic-gradient": true, "border-linear-gradient": true,
+	"mask-linear-gradient": true, "highlighted": true, "font": true,
+	"font-features": true, "password": true, "value": true, "placeholder": true,
+	"multiline": true, "max-lines": true, "truncate-middle": true,
+}
+
+// styleIgnore 是"确定与外观无关"的方法（行为/无障碍/数据流），明确跳过。
+var styleIgnore = map[string]bool{
+	"Access": true,
+	"AccessAll": true,
+	"AccessByRole": true,
+	"AccessChildren": true,
+	"AccessDisabled": true,
+	"AccessHidden": true,
+	"AccessSelected": true,
+	"ActiveDescendant": true,
+	"Animate": true,
+	"AnimateColor": true,
+	"AnimatePose": true,
+	"AnimateTo": true,
+	"AnimateWith": true,
+	"Attach": true,
+	"AttachEdgeMargin": true,
+	"AttachTo": true,
+	"AttachedAnchors": true,
+	"AttachedOrigin": true,
+	"AutoComplete": true,
+	"AutoFocus": true,
+	"Autofill": true,
+	"Autocorrect": true,
+	"Busy": true,
+	"Cache": true,
+	"Changed": true,
+	"ChildExit": true,
+	"ClickModifiers": true,
+	"Clicked": true,
+	"Clicks": true,
+	"Composing": true,
+	"ContextMenu": true,
+	"Controls": true,
+	"CopyData": true,
+	"Current": true,
+	"Debug": true,
+	"DescribedBy": true,
+	"Description": true,
+	"DimDisabled": true,
+	"Dismissed": true,
+	"DoubleClicked": true,
+	"Drag": true,
+	"DragData": true,
+	"DragDataFrom": true,
+	"DragEnded": true,
+	"DragMissed": true,
+	"DragOffset": true,
+	"DragVelocity": true,
+	"DragWindow": true,
+	"Draggable": true,
+	"Dragged": true,
+	"Dragging": true,
+	"Draw": true,
+	"DrawObjects": true,
+	"DrawOver": true,
+	"DroppedFiles": true,
+	"FileDragOver": true,
+	"Focus": true,
+	"FocusGroup": true,
+	"FocusLeft": true,
+	"FocusVisible": true,
+	"FocusWithin": true,
+	"Focusable": true,
+	"Focused": true,
+	"HandleInput": true,
+	"HandleTextInput": true,
+	"HasPopup": true,
+	"HitTest": true,
+	"Hovered": true,
+	"ID": true,
+	"IgnoreInput": true,
+	"InView": true,
+	"InViewAmount": true,
+	"InViewMargin": true,
+	"InputMethod": true,
+	"Invalid": true,
+	"ErrorMessage": true,
+	"KeepFocus": true,
+	"KeepOpen": true,
+	"KeepScrollbars": true,
+	"Keyboard": true,
+	"KeyShortcuts": true,
+	"LabelledBy": true,
+	"Lang": true,
+	"LayoutBounds": true,
+	"LocalToWindow": true,
+	"LongPressed": true,
+	"Loop": true,
+	"MaximizeButton": true,
+	"Menu": true,
+	"Modal": true,
+	"Multiselectable": true,
+	"ObserveInput": true,
+	"OnPaste": true,
+	"OnTextKey": true,
+	"OnUnmount": true,
+	"OverlayShortcut": true,
+	"PassThrough": true,
+	"PopoverMenu": true,
+	"PopoverMenuButton": true,
+	"PositionInSet": true,
+	"PressCanceled": true,
+	"Pressed": true,
+	"PressedButton": true,
+	"PressedInside": true,
+	"PressedOutside": true,
+	"PressedPointer": true,
+	"PullToRefresh": true,
+	"Query": true,
+	"ReadOnly": true,
+	"ReplaceText": true,
+	"ReturnKey": true,
+	"RightClicked": true,
+	"Role": true,
+	"RoleDescription": true,
+	"RowClicked": true,
+	"RowDoubleClicked": true,
+	"RowCount": true,
+	"RowIndex": true,
+	"ScrollIntoView": true,
+	"ScrollWith": true,
+	"Search": true,
+	"Selectable": true,
+	"Selected": true,
+	"SelectedTexts": true,
+	"Selecting": true,
+	"SelectionColor": true,
+	"SetChanged": true,
+	"SetTextSelection": true,
+	"Settled": true,
+	"Shortcut": true,
+	"Sort": true,
+	"SplitLimits": true,
+	"SplitReset": true,
+	"SplitSecond": true,
+	"Spring": true,
+	"Step": true,
+	"Submitted": true,
+	"TextCaret": true,
+	"TextRanges": true,
+	"TextSelection": true,
+	"Timeline": true,
+	"Touches": true,
+	"TrackLines": true,
+	"TrackScroll": true,
+	"Truncated": true,
+	"Unselectable": true,
+	"Value": true,
+	"Velocity": true,
+	"WindowDoubleClicked": true,
+	"WindowToLocal": true,
+	"Browse": true,
+	"Expanded": true,
+	"Label": true,
+	"Dividers": true,
+	"Pretty": true,
+	"Error": true,
+}
+
+// fallbackValue decides how an unknown-but-CSS-shaped argument becomes a value.
+func fallbackValue(v string) string {
+	if strings.HasPrefix(v, "#") || strings.Contains(v, "(") {
+		return v // colors / functions as-is
+	}
+	return px(v)
 }
 
 func prop(method string) string {
@@ -434,7 +640,7 @@ func evalExpr(e ast.Expr, sc *scope, w *walker) (string, bool) {
 				f := parts[0]
 				for _, s := range parts[1:] {
 					i := strings.IndexAny(f, "%v%s%d")
-					if i < 0 {
+					if i < 0 || i+2 > len(f) {
 						break
 					}
 					f = f[:i] + s + f[i+2:]

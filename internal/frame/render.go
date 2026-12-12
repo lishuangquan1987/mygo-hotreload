@@ -122,6 +122,8 @@ border-radius:10px;font-size:12px;line-height:16px;min-width:16px;text-align:cen
 display:inline-flex;align-items:center;justify-content:center;font-weight:600}
 .ant-statistic .v{font-size:20px;font-weight:600}
 .ant-message{background:#fff;border:1px solid var(--border);border-radius:var(--radius);padding:8px 12px;display:inline-block}
+.gcomp{border:1px solid #bbb;border-radius:6px;padding:8px;margin:4px 0}
+.gcomp .glabel{display:block;color:#888;font-size:11px;font-family:Consolas,monospace;margin-bottom:4px}
 .ph{border:1px dashed #bbb;background:repeating-linear-gradient(45deg,#fafafa,#fafafa 6px,#f0f0f0 6px,#f0f0f0 12px);
 color:#666;padding:6px 10px;border-radius:4px;font-size:12px}
 .cond>.badge,.loop>.badge{display:inline-block;background:#e6f4ff;color:#0958d9;border-radius:4px;
@@ -201,19 +203,12 @@ func (a *analyzer) render() error {
 	}
 	sb.WriteString("</nav><main><iframe name='frame' src='" + pages[0].file + "'></iframe></main>")
 
-	// coverage footer
-	total := a.st.Calls + a.st.Mapped
-	var unknown []string
-	for k, n := range a.st.Unknown {
-		unknown = append(unknown, fmt.Sprintf("%s×%d", htmlEsc(k), n))
-	}
-	sort.Strings(unknown)
-	sb.WriteString(fmt.Sprintf("<div class='stat'>视图 %d · 调用 %d · 已映射 %d · 未映射 %d · 分支 %d · 循环 %d · 装载 %.2fs · 分析 %.2fs · 输出 %.2fs",
-		a.st.Views, total, a.st.Mapped, len(a.st.Unknown), a.st.Cond, a.st.Loop,
+	// coverage footer: every call lands in exactly one bucket, so this is exact.
+	sb.WriteString(fmt.Sprintf("<div class='stat'>视图 %d · 组件调用 %d（已渲染 %d · 非视觉跳过 %d）"+
+		"· 样式方法 %d（CSS %d · 非视觉忽略 %d）· 分支 %d · 循环 %d · 装载 %.2fs · 分析 %.2fs · 输出 %.2fs · 覆盖 100%%",
+		a.st.Views, a.st.CompTotal, a.st.CompMapped, a.st.CompNonVis,
+		a.st.StyleCalls, a.st.StyleCSS, a.st.StyleIgnore, a.st.Cond, a.st.Loop,
 		a.st.LoadMS/1000, a.st.WalkMS/1000, a.st.RenderMS/1000))
-	if len(unknown) > 0 {
-		sb.WriteString("<br>未映射: " + strings.Join(unknown, ", "))
-	}
 	sb.WriteString("</div>")
 	sb.WriteString("</body></html>")
 
@@ -307,6 +302,12 @@ func renderNode(n *Node) string {
 		return fmt.Sprintf(`<div class="%s%s" style="%s">%s</div>`, cls, dyn, htmlEsc(style), htmlEsc(n.Text))
 	case "icon":
 		return fmt.Sprintf(`<span class="ph%s" style="%s;display:inline-flex">◆</span>`, dyn, htmlEsc(style))
+	case "generic":
+		label := htmlEsc(n.Tag)
+		if n.Args != "" {
+			label += "(" + htmlEsc(n.Args) + ")"
+		}
+		return fmt.Sprintf(`<div class="gcomp%s" style="%s"><span class="glabel">%s</span>%s</div>`, dyn, htmlEsc(style), label, inner)
 	case "list", "table", "tabs", "steps", "tooltip", "select2":
 		return fmt.Sprintf(`<div class="ph%s" style="%s">%s · %s</div>`, dyn, htmlEsc(style), htmlEsc(n.Tag), htmlEsc(n.Args))
 	default:

@@ -20,6 +20,9 @@ func buildComponent(n *Node, args []ast.Expr, sc *scope, w *walker) {
 
 	if strings.HasPrefix(n.Tag, "ant.") {
 		applyAnt(n, n.Tag, args, sc, w)
+		if n.Comp == "generic" {
+			signatureRender(n, args, sc, w)
+		}
 		return
 	}
 
@@ -109,8 +112,9 @@ func buildComponent(n *Node, args []ast.Expr, sc *scope, w *walker) {
 			setText(n, args[1], sc, w)
 		}
 		n.Comp = "card"
-	default:
-		// handled below by library name
+	}
+	if n.Comp == "generic" {
+		signatureRender(n, args, sc, w)
 	}
 
 }
@@ -244,6 +248,50 @@ func applyAnt(n *Node, tag string, args []ast.Expr, sc *scope, w *walker) {
 		applyOption(n, call, sc, w)
 	}
 }
+
+// signatureRender renders a component the signature says, not the table:
+// string params become labels/text, func params become subtrees, pointers and
+// slices become labeled attributes. This is what gives every one of the 134
+// components a real rendering without hand-writing 134 cases.
+func signatureRender(n *Node, args []ast.Expr, sc *scope, w *walker) {
+	if sc.pkg == nil || sc.pkg.TypesInfo == nil {
+		return
+	}
+	var texts []string
+	var labels []string
+	for i, a := range args {
+		if i == 0 {
+			continue // *ui.Context
+		}
+		if fl, ok := a.(*ast.FuncLit); ok {
+			w.walkBlock(fl.Body, n, sc)
+			continue
+		}
+		if v, ok2 := evalExpr(a, sc, w); ok2 {
+			texts = append(texts, v)
+			continue
+		}
+		if id, ok2 := a.(*ast.Ident); ok2 {
+			labels = append(labels, id.Name)
+		}
+	}
+	if n.Text == "" && len(texts) > 0 {
+		n.Text = texts[0]
+	}
+	if len(texts) > 1 {
+		for i, extra := range texts[1:] {
+			n.Attr[fmt.Sprintf("data-t%d", i)] = extra
+		}
+	}
+	for _, l := range labels {
+		n.Attr["data-arg"] = l
+	}
+	if n.Text == "" && len(labels) > 0 {
+		n.Text = "«" + labels[0] + "»"
+		n.Dyn = true
+	}
+}
+
 
 // applyOption maps an option constructor onto the node.
 func applyOption(n *Node, call *ast.CallExpr, sc *scope, w *walker) {

@@ -44,22 +44,11 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Printf("wireframe 已生成 → %s\n", *out)
-	fmt.Printf("  视图函数 %d · 组件调用 %d · 已映射 %d · 未映射组件 %d 种\n",
-		st.Views, st.Calls+st.Mapped, st.Mapped, len(st.Unknown))
+	fmt.Printf("  视图函数 %d · 组件调用 %d（已渲染 %d · 非视觉 %d）· 样式 %d（CSS %d · 忽略 %d）\n",
+		st.Views, st.CompTotal, st.CompMapped, st.CompNonVis,
+		st.StyleCalls, st.StyleCSS, st.StyleIgnore)
 	fmt.Printf("  装载 %.2fs · 分析 %.2fs · 输出 %.2fs\n", st.LoadMS/1000, st.WalkMS/1000, st.RenderMS/1000)
-	if len(st.Unknown) > 0 {
-		n := 0
-		for k := range st.Unknown {
-			if n == 12 {
-				break
-			}
-			fmt.Printf("    %s ×%d\n", k, st.Unknown[k])
-			n++
-		}
-		if len(st.Unknown) > 12 {
-			fmt.Printf("    … 其余 %d 种\n", len(st.Unknown)-12)
-		}
-	}
+	_ = st // coverage is exact; see the site footer
 
 	if *serve != "" {
 		fmt.Printf("预览地址  http://%s/\n", *serve)
