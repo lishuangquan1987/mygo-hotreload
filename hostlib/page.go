@@ -33,6 +33,13 @@ body.one .frame{max-width:none;max-height:none}
 canvas{display:block;max-width:100%;max-height:100%;width:auto;height:auto;
 image-rendering:auto;-webkit-user-drag:none;user-select:none;touch-action:none}
 body.one canvas{max-width:none;max-height:none}
+/* A focused view is a component, not a window: frame it on the theme's page
+   colour with breathing room, and keep it readable even when the widget is
+   small (a lone button would otherwise be a 97×64 postage stamp). */
+body.focus .frame{background:#fff;border-radius:12px;padding:24px;
+box-shadow:0 18px 60px #000a,0 0 0 1px #2c2c34;min-width:340px;min-height:240px;
+display:grid;place-items:center}
+body.focus canvas{min-width:280px}
 footer{padding:6px 14px;border-top:1px solid #26262c;color:#7c7c86;display:flex;gap:16px;flex:none;background:#16161a}
 kbd{background:#23232a;border:1px solid #34343d;border-bottom-width:2px;border-radius:4px;padding:0 4px;font-size:11px}
 #hint{color:#5d5d66}
@@ -48,6 +55,7 @@ kbd{background:#23232a;border:1px solid #34343d;border-bottom-width:2px;border-r
     <option value="820x1180">平板 820×1180</option>
     <option value="390x844">手机 390×844</option>
   </select>
+  <button id="appview" title="预览整个应用程序（应用自己的主视图与尺寸）" hidden>整应用</button>
   <button id="fit" class="on" title="自适应窗口 / 1:1 实际像素">自适应</button>
   <button id="theme" title="切换明暗">暗色</button>
   <button id="scale" title="渲染倍率（更清晰但更慢）">1×</button>
@@ -70,9 +78,11 @@ var themeBtn = document.getElementById('theme');
 var scaleBtn = document.getElementById('scale');
 var sizeSel = document.getElementById('size');
 var projSel = document.getElementById('proj');
+var appBtn = document.getElementById('appview');
 
 var W = 0, H = 0;          // app window size in DIPs, from the host
 var appW = 0, appH = 0;    // the size the app asked for (the "application default")
+var viewName = '';         // the named view being previewed ("" = the whole app)
 var frameId = 0;           // last frame we hold
 var dark = false, scale = 1, fit = true, textInput = false;
 var inFlight = false, again = false, lastChange = 0, idleMs = 40;
@@ -148,7 +158,9 @@ function syncStats() {
   return fetch('/api/stats', {cache: 'no-store'}).then(function (r) { return r.json(); }).then(function (s) {
     var resized = (W !== s.w || H !== s.h);
     W = s.w; H = s.h; scale = s.scale || 1;
-    if (!appW) { appW = W; appH = H; }
+    // The app's own size comes from the host: the preview may be fitted to a
+    // focused view, so the page cannot infer it from the current w/h.
+    if (s.appW) { appW = s.appW; appH = s.appH; }
     if (resized) {
       pxinfo.textContent = Math.round(W * scale) + '×' + Math.round(H * scale) + ' px';
     }
@@ -161,6 +173,13 @@ function syncStats() {
     else if (s.buildErr) { stateEl.textContent = '有编译错误'; stateEl.classList.remove('ready'); }
     else { stateEl.textContent = '已就绪'; stateEl.classList.add('ready'); }
     textInput = !!s.textInput;
+    viewName = s.view || '';
+    // A named view is a component under the designer's cursor: frame it like
+    // a widget (white card, centred, readable) and offer the way back to the
+    // whole application. The app's own view keeps the window look.
+    document.body.classList.toggle('focus', !!viewName);
+    appBtn.hidden = !viewName;
+    appBtn.textContent = '整应用' + (viewName ? '（' + viewName.split('/').pop() + ' → 应用）' : '');
     return s;
   }).catch(function () {});
 }
@@ -266,6 +285,12 @@ sizeSel.onchange = function (e) {
   if (v === 'app') { send({kind: 'resize', w: appW || W, h: appH || H}); return; }
   var p = v.split('x');
   send({kind: 'resize', w: Number(p[0]), h: Number(p[1])});
+};
+// Returning to the whole application resets the size too, so the toolbar's
+// size select and the frame agree again.
+appBtn.onclick = function () {
+  fetch('/api/view', {method: 'POST', headers: {'content-type': 'application/json'},
+    body: JSON.stringify({name: '__app__'})}).then(function () { return syncStats(); });
 };
 themeBtn.onclick = function () {
   dark = !dark;

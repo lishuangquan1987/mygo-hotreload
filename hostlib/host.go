@@ -41,6 +41,12 @@ type Options struct {
 	// Pass a method value (app.View) or a no-arg builder; callers that
 	// generate the adapter need not care which generation is in use.
 	View any
+	// Views, when set, registers named views the designer can switch between
+	// at runtime (POST /api/view {"name":"…"}): the editor picks the view
+	// under the cursor and the host swaps it in-process — no recompile, no
+	// restart. Keys are stable identifiers ("pkg.Func"), values follow the
+	// same rules as View (a method value or a no-arg builder).
+	Views map[string]any
 	// Width and Height are the window size in DIPs.
 	Width, Height float32
 	// Addr is the listen address; default 127.0.0.1:5180.
@@ -73,6 +79,11 @@ type Options struct {
 	// host (URL, window size, pid). Editors and test harnesses use it to find
 	// the preview when the port was chosen by the OS (-addr 127.0.0.1:0).
 	SessionFile string
+	// NavFile, when set, is the navigation memory: the host records every
+	// successful label click, and on startup replays the log a previous host
+	// left there, so the designer is back on the view they were editing
+	// instead of the app's home page. Consumed once, like StateFile.
+	NavFile string
 	// Quiet silences the startup log line.
 	Quiet bool
 }
@@ -144,10 +155,15 @@ type host struct {
 	// dirty is set by every input and by reloads: a repaint can happen inside
 	// the event that causes it, so "no frame pending" does not mean "nothing
 	// changed on screen". It is what makes hover and drag feedback show up.
-	dirty   bool
-	lastPix []byte
-	rows    []byte // stride-compaction scratch
-	out     []byte // copy handed to the network, made under the lock
+	dirty    bool
+	lastPix  []byte
+	rows     []byte         // stride-compaction scratch
+	out      []byte         // copy handed to the network, made under the lock
+	navLog   []string       // labels the host navigated by (see session.go)
+	views    map[string]any // named views switchable at runtime (see Views)
+	viewName string         // the name of the currently served view, "" for View
+	appW     float32        // the width the app itself asked for, recorded at startup:
+	appH     float32        // returning to the app view restores it
 }
 
 // Serve blocks serving the preview UI until the process exits.
@@ -170,8 +186,10 @@ func Serve(o Options) error {
 
 	watchParent()
 	restoreState(o)
+	nav := popNavLog(o.NavFile)
 
-	hp := &host{w: o.Width, h: o.Height, scale: 1, opt: o, started: time.Now()}
+	hp := &host{w: o.Width, h: o.Height, scale: 1, opt: o, started: time.Now(), appW: o.Width, appH: o.Height}
+	hp.views = o.Views
 	t0 := time.Now()
 	tt, err := newTester(o.View, o.Width, o.Height)
 	if err != nil {
@@ -179,6 +197,20 @@ func Serve(o Options) error {
 	}
 	hp.tt = tt
 	hp.buildMs = time.Since(t0)
+	// The named view comes first: it is exact (the designer's editor put the
+	// cursor there). The label log is the best-effort path for views the app
+	// shows through its own navigation; it only runs when no named view
+	// claimed the frame, since the two would fight over the tester.
+	if nav.View != "" {
+		hp.restoreNamedView(nav.View)
+	} else if len(nav.Labels) > 0 {
+		hp.mu.Lock()
+		n := hp.replayNav(nav.Labels)
+		hp.mu.Unlock()
+		if n > 0 {
+			log.Printf("back on the view you were editing: replayed %d click(s)", n)
+		}
+	}
 
 	if o.ThemeFile != "" {
 		if b, err := os.ReadFile(o.ThemeFile); err == nil {
@@ -250,13 +282,47 @@ func Serve(o Options) error {
 	mux.HandleFunc("/api/click", func(rw http.ResponseWriter, r *http.Request) {
 		text := r.URL.Query().Get("text")
 		if text == "" {
-			var body struct{ Text string `json:"text"` }
+			var body struct {
+				Text string `json:"text"`
+			}
 			json.NewDecoder(r.Body).Decode(&body)
 			text = body.Text
 		}
 		x, y, ok := hp.clickText(text)
+		if ok {
+			// Navigations are remembered so the view being edited survives a
+			// recompile (see session.go). The cap lives in pushNavLog.
+			hp.mu.Lock()
+			hp.navLog = append(hp.navLog, text)
+			if len(hp.navLog) > navLogCap {
+				hp.navLog = hp.navLog[len(hp.navLog)-navLogCap:]
+			}
+			hp.mu.Unlock()
+		}
 		rw.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(rw, `{"ok":%t,"x":%.2f,"y":%.2f}`, ok, x, y)
+	})
+	// /api/navlog hands the tool the navigation log before a rebuild: the
+	// tool stops this host, then replays the log against the new one.
+	mux.HandleFunc("/api/navlog", func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Type", "application/json")
+		if r.Method == "POST" {
+			// A replay request from the tool: the labels are in the body.
+			var in struct {
+				Labels []string `json:"labels"`
+			}
+			if json.NewDecoder(r.Body).Decode(&in) == nil {
+				hp.mu.Lock()
+				n := hp.replayNav(in.Labels)
+				hp.mu.Unlock()
+				fmt.Fprintf(rw, `{"ok":true,"applied":%d}`, n)
+				return
+			}
+		}
+		hp.mu.Lock()
+		labels := append([]string(nil), hp.navLog...)
+		hp.mu.Unlock()
+		json.NewEncoder(rw).Encode(map[string]any{"labels": labels})
 	})
 	// /api/dump writes the app's state so the next build can pick it up.
 	mux.HandleFunc("/api/dump", func(rw http.ResponseWriter, r *http.Request) {
@@ -351,6 +417,49 @@ func Serve(o Options) error {
 		fmt.Fprintf(rw, `{"ms":%.2f,"err":%q,"stats":%s}`,
 			float64(d.Microseconds())/1000, errMsg, hp.statsJSON())
 	})
+	// /api/view switches to a named view registered through Options.Views:
+	// the editor resolves "cursor is inside func Basic" to a name, POSTs it,
+	// and the host swaps the view tree in-process. Milliseconds, state in
+	// package-level signals survives; the tester is rebuilt because the view
+	// function changed.
+	//
+	// The reserved name "__app__" returns to the application's own root view
+	// ("preview the whole app") — it is rendered at the app's requested size
+	// and not fitted to content, because the app page is meant to fill.
+	mux.HandleFunc("/api/view", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Name == "" {
+			http.Error(rw, `{"err":"expected {\"name\":\"…\"}"}`, 400)
+			return
+		}
+		rw.Header().Set("Content-Type", "application/json")
+		if in.Name == "__app__" {
+			hp.mu.Lock()
+			d, errMsg := hp.restoreAppView()
+			if errMsg == "" {
+				hp.viewName = ""
+			}
+			hp.mu.Unlock()
+			fmt.Fprintf(rw, `{"ms":%.2f,"err":%q}`, float64(d.Microseconds())/1000, errMsg)
+			return
+		}
+		hp.mu.Lock()
+		v, ok := hp.views[in.Name]
+		hp.mu.Unlock()
+		if !ok {
+			fmt.Fprintf(rw, `{"err":%q}`, "unknown view "+in.Name+" (is it registered in this build?)")
+			return
+		}
+		hp.mu.Lock()
+		d, errMsg := hp.switchView(v)
+		if errMsg == "" {
+			hp.viewName = in.Name
+		}
+		hp.mu.Unlock()
+		fmt.Fprintf(rw, `{"ms":%.2f,"err":%q}`, float64(d.Microseconds())/1000, errMsg)
+	})
 	mux.HandleFunc("/api/stats", func(rw http.ResponseWriter, r *http.Request) {
 		rw.Header().Set("Content-Type", "application/json")
 		rw.Write([]byte(hp.statsJSON()))
@@ -358,7 +467,9 @@ func Serve(o Options) error {
 	// /api/builderr is pushed by the mygo-preview tool when a rebuild of the
 	// surrounding project failed: the last good build keeps serving.
 	mux.HandleFunc("/api/builderr", func(rw http.ResponseWriter, r *http.Request) {
-		var in struct{ Err string `json:"err"` }
+		var in struct {
+			Err string `json:"err"`
+		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			http.Error(rw, err.Error(), 400)
 			return
@@ -414,12 +525,12 @@ func Serve(o Options) error {
 // session is what SessionFile holds: enough for an editor to reach the
 // preview without guessing a port, and to tell a stale file from a live one.
 type session struct {
-	URL     string `json:"url"`
-	Addr    string `json:"addr"`
-	Title   string `json:"title"`
-	Width   int    `json:"width"`
-	Height  int    `json:"height"`
-	PID int `json:"pid"`
+	URL    string `json:"url"`
+	Addr   string `json:"addr"`
+	Title  string `json:"title"`
+	Width  int    `json:"width"`
+	Height int    `json:"height"`
+	PID    int    `json:"pid"`
 	// Manager is the mygo-preview process that spawned this host: stopping it
 	// is how a script or an editor tears the whole preview down.
 	Manager int    `json:"manager,omitempty"`
@@ -584,22 +695,144 @@ func (hp *host) reload() (time.Duration, string) {
 	return hp.lastReload, ""
 }
 
-// watchTheme mtime-polls the theme file; real content changes trigger a
+// switchView rebuilds the view tree around a different view function: the
+// in-process "designer moved the cursor to another view" path. Package-level
+// signals survive (nothing restarts); the tester must be rebuilt because the
+// root function changed. The lock must be held by the caller.
+//
+// After the swap the window is fitted to the content: a sample view is a
+// button, not a 1280×800 page, and showing it corner-pinned in a huge canvas
+// reads as "broken". fitToContent rasterises, finds the bounding box of
+// non-background pixels, and resizes down to it (twice, since layout can
+// reflow at the new size).
+func (hp *host) switchView(v any) (time.Duration, string) {
+	t0 := time.Now()
+	if hp.opt.OnReload != nil {
+		hp.opt.OnReload()
+	}
+	hp.tt.Close()
+	tt, err := newTester(v, hp.w, hp.h)
+	if err != nil {
+		return time.Since(t0), err.Error()
+	}
+	tt.SetScale(hp.scale)
+	hp.tt = tt
+	hp.fitToContent()
+	hp.resetFrame()
+	return time.Since(t0), ""
+}
+
+// fitToContent resizes the window to the content's bounding box plus a small
+// margin. Two passes: the first resize can reflow the layout (wrapped rows,
+// percentage widths), so the box is measured again and refined once. The
+// lock must be held by the caller.
+func (hp *host) fitToContent() {
+	const margin = 32
+	for pass := 0; pass < 2; pass++ {
+		img := hp.tt.Image()
+		b := img.Bounds()
+		w, h := b.Dx(), b.Dy()
+		if w <= 0 || h <= 0 {
+			return
+		}
+		minX, minY, maxX, maxY := w, h, -1, -1
+		bg := bgColorAt(img)
+		for y := 0; y < h; y++ {
+			row := img.Pix[y*img.Stride : y*img.Stride+w*4]
+			for x := 0; x < w; x++ {
+				if row[x*4] != bg[0] || row[x*4+1] != bg[1] || row[x*4+2] != bg[2] {
+					if x < minX {
+						minX = x
+					}
+					if x > maxX {
+						maxX = x
+					}
+					if y < minY {
+						minY = y
+					}
+					if y > maxY {
+						maxY = y
+					}
+				}
+			}
+		}
+		if maxX < 0 {
+			return // an empty view: keep the current size
+		}
+		newW := float32(maxX - minX + 1 + margin*2)
+		newH := float32(maxY - minY + 1 + margin*2)
+		if newW > float32(w) {
+			newW = float32(w) // never grow past the canvas the app asked for
+		}
+		if newH > float32(h) {
+			newH = float32(h)
+		}
+		if abs32(newW-hp.w) < 2 && abs32(newH-hp.h) < 2 {
+			return // converged
+		}
+		hp.tt.Resize(newW, newH)
+		hp.w, hp.h = newW, newH
+	}
+}
+
+func abs32(v float32) float32 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+// restoreAppView returns to the application's own root view at the size the
+// app asked for: the "preview the whole program" path. The lock must be held
+// by the caller.
+func (hp *host) restoreAppView() (time.Duration, string) {
+	t0 := time.Now()
+	if hp.opt.OnReload != nil {
+		hp.opt.OnReload()
+	}
+	hp.tt.Close()
+	tt, err := newTester(hp.opt.View, hp.appW, hp.appH)
+	if err != nil {
+		return time.Since(t0), err.Error()
+	}
+	tt.SetScale(hp.scale)
+	hp.tt = tt
+	hp.w, hp.h = hp.appW, hp.appH
+	hp.resetFrame()
+	return time.Since(t0), ""
+}
+
+// bgColorAt reads the top-left pixel: sample views fill their background with
+// the theme's page colour, so a pixel that differs marks real content.
+func bgColorAt(img *image.RGBA) [3]byte {
+	return [3]byte{img.Pix[0], img.Pix[1], img.Pix[2]}
+}
+
+// watchTheme polls the theme file; real content changes trigger a
 // no-recompile rebuild (state survives).
+//
+// The decision is made on CONTENT, not on modification time: an in-place
+// overwrite of the same length can leave LastWriteTime where it was on NTFS
+// (the metadata update is deferred) — `{gap:12}` → `{gap:16}` is exactly such
+// an edit, and a clock-based check never sees it. mtime only decides whether
+// it is worth reading the file this tick; every 50 ticks the file is read
+// anyway, as a floor for filesystems that lie about mtime in both directions.
 func (hp *host) watchTheme() {
 	file := hp.opt.ThemeFile
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
+	ticks := 0
 	for range tick.C {
+		ticks++
 		fi, err := os.Stat(file)
 		if err != nil {
 			continue
 		}
 		mt := fi.ModTime()
 		hp.mu.Lock()
-		changed := !mt.Equal(hp.themeMtime)
+		worthReading := !mt.Equal(hp.themeMtime)
 		hp.mu.Unlock()
-		if !changed {
+		if !worthReading && ticks%50 != 0 {
 			continue
 		}
 		b, err := os.ReadFile(file)
@@ -629,13 +862,13 @@ func (hp *host) statsJSON() string {
 	defer hp.mu.Unlock()
 	return fmt.Sprintf(
 		`{"reloads":%d,"autoReloads":%d,"lastReloadMs":%.2f,"buildMs":%.2f,"frames":%d,"buildErr":%q,"textInput":%t,"uptime":%.1f,`+
-			`"w":%g,"h":%g,"scale":%g,"frame":%d,"project":%q,"building":%t}`,
+			`"w":%g,"h":%g,"scale":%g,"frame":%d,"project":%q,"building":%t,"view":%q,"appW":%g,"appH":%g}`,
 		hp.reloads, hp.autoReloads,
 		float64(hp.lastReload.Microseconds())/1000,
 		float64(hp.buildMs.Microseconds())/1000,
 		hp.frames, hp.buildErr, hp.tt.TextInputActive(),
 		time.Since(hp.started).Seconds(),
-		hp.w, hp.h, hp.scale, hp.frameID, hp.opt.Project, hp.building)
+		hp.w, hp.h, hp.scale, hp.frameID, hp.opt.Project, hp.building, hp.viewName, hp.appW, hp.appH)
 }
 
 func (hp *host) cursor() string { return hp.doString(hp.tt.Cursor) }

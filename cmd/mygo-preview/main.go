@@ -25,8 +25,13 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -99,12 +104,31 @@ func main() {
 	flag.Float64Var(&widthFlag, "w", 0, "window width in DIPs (default: the app's WindowOptions)")
 	flag.Float64Var(&heightFlag, "h", 0, "window height in DIPs (default: the app's WindowOptions)")
 	flag.StringVar(&cfg.title, "title", "", "window title shown in the browser (default: the app's)")
+	flag.BoolVar(&listViews, "list", false, "list every previewable view as JSON and exit (for editor plugins)")
+	flag.StringVar(&atFile, "at", "", "`at FILE LINE`: switch the running preview to the view containing that line")
+	flag.IntVar(&atLine, "line", 0, "the line for -at")
 	flag.Parse()
+
+	// `mygo-preview -at FILE -line N`: the editor's cursor sits inside some
+	// view function; resolve which one and switch the running preview to it.
+	// The preview must already be running (its session.json names the port);
+	// this command never compiles anything, so it is fast enough to bind to a
+	// key.
+	if atFile != "" {
+		runAt(atFile, atLine)
+		return
+	}
 
 	dirs := flag.Args()
 	if len(dirs) == 0 {
 		dirs = []string{"."}
 	}
+
+	if listViews {
+		runListViews(dirs)
+		return
+	}
+
 	multi := len(dirs) > 1
 	cfg.registry = registryDir()
 	if multi {
@@ -285,6 +309,11 @@ func registryDir() string {
 var (
 	widthFlag  float64
 	heightFlag float64
+	listViews  bool
+	// -at/-line drive the `at` command: switch the running preview to the
+	// view under the editor's cursor (see runAt).
+	atFile string
+	atLine int
 )
 
 // applySize resolves the preview size: flags win, then the app's own
@@ -325,4 +354,127 @@ func runLibrary(cfg *config, p *project) error {
 func fatal(format string, a ...any) {
 	fmt.Fprintf(os.Stderr, "mygo-preview: "+format+"\n", a...)
 	os.Exit(1)
+}
+
+// viewEntry is one line of -list output: what a plugin needs to map "the file
+// I am editing" to "the view to preview". File is the absolute path of the
+// file declaring the view, so the mapping is a plain lookup.
+type viewEntry struct {
+	Name   string `json:"name"` // e.g. mygo-antdesign/samples/button.Basic
+	Pkg    string `json:"pkg"`  // package directory, absolute
+	File   string `json:"file"` // declaring file, absolute
+	Kind   string `json:"kind"` // "func" | "method"
+	IsMain bool   `json:"isMain"`
+}
+
+// runListViews prints every view the tool can preview in the given projects.
+// It reuses the same detection rules as a real preview, so what it lists is
+// what `-pkg … -view …` accepts.
+func runListViews(dirs []string) {
+	if len(dirs) == 0 {
+		dirs = []string{"."}
+	}
+	var out []viewEntry
+	for _, d := range dirs {
+		abs, err := filepath.Abs(d)
+		if err != nil {
+			continue
+		}
+		root, modPath, err := moduleOf(abs)
+		if err != nil {
+			continue
+		}
+		filepath.WalkDir(root, func(path string, dent fs.DirEntry, err error) error {
+			if err != nil || !dent.IsDir() {
+				return nil
+			}
+			if path != root {
+				name := dent.Name()
+				if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+					return filepath.SkipDir
+				}
+				switch name {
+				case "vendor", "node_modules", "testdata", "bin", "dist":
+					return filepath.SkipDir
+				}
+			}
+			if !importsMygoUI(path) {
+				return nil
+			}
+			files, err := packageFiles(path)
+			if err != nil || len(files) == 0 {
+				return nil
+			}
+			fset := token.NewFileSet()
+			var pkgName string
+			var isMain bool
+			var parsed [](*ast.File)
+			for _, f := range files {
+				af, ferr := parser.ParseFile(fset, f, nil, parser.SkipObjectResolution)
+				if ferr != nil {
+					continue
+				}
+				if pkgName == "" {
+					pkgName = af.Name.Name
+				}
+				if af.Name.Name == "main" {
+					isMain = true
+				}
+				if af.Name.Name == pkgName {
+					parsed = append(parsed, af)
+				}
+			}
+			for i, af := range parsed {
+				for _, decl := range af.Decls {
+					fn, ok := decl.(*ast.FuncDecl)
+					if !ok || fn.Name == nil || !fn.Name.IsExported() || fn.Body == nil {
+						continue
+					}
+					usesCtx, arity := viewParams(fn.Type.Params)
+					if arity > 1 {
+						continue
+					}
+					kind := ""
+					if fn.Recv != nil && len(fn.Recv.List) > 0 {
+						if usesCtx || fn.Name.Name == "View" {
+							kind = "method"
+						}
+					} else if usesCtx {
+						kind = "func"
+					} else if arity == 0 && buildsUI(fn) &&
+						(fn.Type.Results == nil || len(fn.Type.Results.List) == 0) {
+						kind = "func"
+					}
+					if kind == "" {
+						continue
+					}
+					out = append(out, viewEntry{
+						Name:   modPath + "/" + filepath.ToSlash(relTo(root, path)) + "." + fn.Name.Name,
+						Pkg:    path,
+						File:   files[findFileIndex(files, fset, af)],
+						Kind:   kind,
+						IsMain: isMain,
+					})
+					_ = i
+				}
+			}
+			return nil
+		})
+	}
+	if out == nil {
+		out = []viewEntry{}
+	}
+	b, _ := json.MarshalIndent(out, "", "  ")
+	fmt.Println(string(b))
+}
+
+// findFileIndex maps a parsed file back to its path in the input list.
+func findFileIndex(files []string, fset *token.FileSet, af *ast.File) int {
+	pos := fset.Position(af.Pos())
+	for i, f := range files {
+		if f == pos.Filename {
+			return i
+		}
+	}
+	return 0
 }

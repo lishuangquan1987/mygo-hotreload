@@ -164,5 +164,5 @@ var namedKeys = map[string]ui.Key{
 	"BracketLeft": ui.KeyBracketLeft, "BracketRight": ui.KeyBracketRight,
 	"Backslash": ui.KeyBackslash, "Backquote": ui.KeyBackquote,
 	"ContextMenu": ui.KeyContextMenu,
-	" ": ui.KeySpace, "Spacebar": ui.KeySpace,
+	" ":           ui.KeySpace, "Spacebar": ui.KeySpace,
 }

@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"image"
 
-	"github.com/egoist/mygo/ui"
 	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
 )
 
 // newTester builds the headless tester for a mygo v1.x view (func()).
@@ -74,10 +74,10 @@ func (d *driver) KeyUp(key string) bool {
 	return true
 }
 
-func (d *driver) SetDark(dark bool)       { d.tt.SetDark(dark) }
-func (d *driver) Resize(w, h float32)     { d.tt.Resize(w, h) }
-func (d *driver) SetScale(scale float32)  { d.tt.SetScale(scale) }
-func (d *driver) TextInputActive() bool   { return false }
+func (d *driver) SetDark(dark bool)      { d.tt.SetDark(dark) }
+func (d *driver) Resize(w, h float32)    { d.tt.Resize(w, h) }
+func (d *driver) SetScale(scale float32) { d.tt.SetScale(scale) }
+func (d *driver) TextInputActive() bool  { return false }
 
 func (d *driver) Find(text string) (rect, bool) {
 	r, ok := d.tt.Find(text)
@@ -159,5 +159,5 @@ var namedKeys = map[string]ui.Key{
 	"BracketLeft": ui.KeyBracketLeft, "BracketRight": ui.KeyBracketRight,
 	"Backslash": ui.KeyBackslash, "Backquote": ui.KeyBackquote,
 	"ContextMenu": ui.KeyContextMenu,
-	" ": ui.KeySpace, "Spacebar": ui.KeySpace,
+	" ":           ui.KeySpace, "Spacebar": ui.KeySpace,
 }
