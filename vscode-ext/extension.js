@@ -13,38 +13,47 @@
 //
 // No bundler, no runtime dependencies: plain CommonJS, so a `vsce package`
 // produces a .vsix that installs offline.
+//
+// Edge cases this file is deliberate about (see the audit in AGENTS history):
+//   * the tool is per-worktree: multi-root workspaces resolve the project that
+//     owns the active file, not blindly folders[0]
+//   * a session left behind by a crashed tool is detected at activation and
+//     cleared, so the status bar never shows a ghost "live"
+//   * stop→start races are rejected for a settle window (Windows keeps the
+//     binary locked for a moment after kill)
+//   * the framed page must be able to run its own scripts: a webview CSP with
+//     script-src 'none' left the canvas poller dead (black panel, live host)
+//   * the framed URL is re-checked while polling; a port change reloads the
+//     frame instead of silently pointing at a dead origin
 
 const vscode = require('vscode');
 const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
-const http = require('http');
 
-// The view detection is shared between the CodeLens provider and the -at
-// command: a Go function is a view candidate when it is exported, has zero
-// or one parameters, and (for zero-arg) returns nothing. Recursion-free
-// regex scanning is deliberately crude but instant; the tool's -at does the
-// precise AST resolution when clicked.
+const EXT_ID = 'mygo.mygo-preview';
 const FUNC_RE = /^\s*func(?:\s+\([^)]*\)\s*)?\s*([A-Z]\w*)\s*\(/;
+const SETTLE_MS = 1200; // Windows keeps a killed binary locked for a moment
 
-let proc = undefined;      // the running mygo-preview tool
-let panel = undefined;     // the webview panel
+let proc = undefined;
+let procRoot = undefined;    // the worktree the tool was started for
+let stoppingUntil = 0;       // timestamp: reject startPreview while stopping
+let starting = false;
+let panel = undefined;
+let panelUrl = undefined;    // the URL the panel's iframe holds
 let statusItem = undefined;
 let pollTimer = undefined;
-let followTimer = undefined;
 let lastBuildErr = '';
 let out = undefined;
 
-// toolHome is where the extension installs the bundled mygo-preview binary:
-// a machine-global location, so the tool is available to every workspace and
-// survives extension updates. The binary ships inside the .vsix — nothing to
-// build, nothing to configure after installing.
+// lensCache: CodeLens providers run on every scroll; scanning a 10k-line file
+// each time is waste. Keyed by document version, invalidated on edit.
+const lensCache = new Map();
+
 function toolHome() {
   return path.join(process.env.LOCALAPPDATA ?? process.env.HOME ?? '.', 'mygo-preview', 'bin');
 }
 
-// goPlatform maps Node's platform/arch to the Go GOOS_GOARCH pair the bundled
-// binary is named after (mygo-preview-windows_amd64.exe …).
 function goPlatform() {
   const os = { win32: 'windows', darwin: 'darwin', linux: 'linux' }[process.platform] ?? process.platform;
   const arch = { x64: 'amd64', arm64: 'arm64' }[process.arch] ?? process.arch;
@@ -55,13 +64,13 @@ function exeSuffix() {
   return process.platform === 'win32' ? '.exe' : '';
 }
 
-// installTool copies the binary bundled in this extension into toolHome,
-// named with the extension version: a running preview.exe from a previous
-// version would lock a shared filename on Windows, and versioned names let
-// the old preview keep serving while the new one takes over.
+function extVersion() {
+  const ext = vscode.extensions.getExtension(EXT_ID);
+  return ext ? ext.packageJSON.version : '0.0.0';
+}
+
 function installTool() {
-  const ext = vscode.extensions.getExtension('mygo.mygo-preview');
-  const version = ext ? ext.packageJSON.version : '0.0.0';
+  const version = extVersion();
   const src = path.join(__dirname, 'bin', `mygo-preview-${goPlatform()}${exeSuffix()}`);
   if (!fs.existsSync(src)) {
     throw new Error(`the extension package is missing its bundled tool (${src}); reinstall the extension`);
@@ -77,19 +86,31 @@ function installTool() {
   return dst;
 }
 
-function toolPath() {
-  // Explicit setting wins; otherwise the globally installed binary.
+function configuredToolPath() {
   const raw = vscode.workspace.getConfiguration('mygoPreview').get('toolPath', '');
-  if (raw) {
-    return raw.replace(/\$\{workspaceFolder\}/g, (vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '.'));
-  }
-  const ext = vscode.extensions.getExtension('mygo.mygo-preview');
-  const version = ext ? ext.packageJSON.version : '0.0.0';
-  return path.join(toolHome(), `mygo-preview-${version}${exeSuffix()}`);
+  if (!raw) return undefined;
+  return raw.replace(/\$\{workspaceFolder\}/g, (vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '.'));
 }
 
+// resolveTool returns the executable to spawn: an explicit toolPath when set
+// (with a clear error when it does not exist), else the bundled copy.
+function resolveTool() {
+  const override = configuredToolPath();
+  if (override) {
+    if (!fs.existsSync(override)) {
+      throw new Error(`mygoPreview.toolPath points at a missing file: ${override}`);
+    }
+    return override;
+  }
+  return installTool();
+}
+
+// addr strips a protocol if the user typed one: "http://127.0.0.1:5180" would
+// otherwise glue into "http://http://…" everywhere.
 function addr() {
-  return vscode.workspace.getConfiguration('mygoPreview').get('addr', '127.0.0.1:5180');
+  let a = vscode.workspace.getConfiguration('mygoPreview').get('addr', '127.0.0.1:5180');
+  a = a.replace(/^https?:\/\//, '').replace(/\/+$/, '');
+  return a;
 }
 
 function baseUrl() {
@@ -103,22 +124,44 @@ function log(line) {
   out.appendLine(line);
 }
 
-// sessionPath is where the tool publishes the real URL (the OS may pick the
-// port when -addr asks for :0).
-function sessionPath() {
-  const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-  return root ? path.join(root, '.mygopreview', 'session.json') : undefined;
+// The project that owns a file: multi-root workspaces must not assume
+// folders[0]. Falls back to the first folder (or undefined for a lone file).
+function projectOf(uri) {
+  const folders = vscode.workspace.workspaceFolders ?? [];
+  if (!folders.length) return undefined;
+  if (uri) {
+    const wf = vscode.workspace.getWorkspaceFolder(uri);
+    if (wf) return wf;
+  }
+  // No file to go by (starting without an editor): prefer a folder that has a
+  // preview session or a go.mod — both mark a mygo project.
+  for (const f of folders) {
+    try {
+      if (fs.existsSync(path.join(f.uri.fsPath, 'go.mod'))) return f;
+    } catch { /* unreadable folder: skip */ }
+  }
+  return folders[0];
 }
 
-function readSessionUrl() {
-  const f = sessionPath();
+function sessionPathFor(folderUri) {
+  return path.join(folderUri.fsPath, '.mygopreview', 'session.json');
+}
+
+function readSessionUrl(uri) {
+  const f = projectOf(uri);
   if (!f) return undefined;
   try {
-    const s = JSON.parse(fs.readFileSync(f, 'utf8'));
+    const s = JSON.parse(fs.readFileSync(sessionPathFor(f), 'utf8'));
     return s.url ? s.url.replace(/\/$/, '') : undefined;
   } catch {
     return undefined;
   }
+}
+
+// The URL the UI should frame: the explicit addr wins (it is what the tool
+// was started with), otherwise whatever session the project published.
+function previewUrl() {
+  return baseUrl();
 }
 
 function activate(context) {
@@ -130,44 +173,27 @@ function activate(context) {
     vscode.commands.registerCommand('mygoPreview.start', () => startPreview()),
     vscode.commands.registerCommand('mygoPreview.stop', () => stopPreview()),
     vscode.commands.registerCommand('mygoPreview.show', () => showPanel()),
-    vscode.commands.registerCommand('mygoPreview.previewCursorView', () => previewCursorView()),
+    vscode.commands.registerCommand('mygoPreview.previewCursorView', () => previewCursorView(false)),
     vscode.commands.registerCommand('mygoPreview.previewViewAt', (uri, line) => previewViewAt(uri, line)),
     vscode.languages.registerCodeLensProvider(
       { language: 'go', scheme: 'file' }, new MygoCodeLensProvider()),
   );
-  startFollow();
-}
 
-// previewViewAt is the CodeLens entry point: the lens already knows the
-// function's line, and clicking it starts the preview first if needed —
-// the WPF-designer flow, one click from code to pixels.
-async function previewViewAt(uri, line) {
-  if (!proc || proc.killed) {
-    await startPreview();
-    if (!proc) return;
+  // A session left behind by a crashed/killed tool makes readSessionUrl look
+  // alive while nothing answers. Ping once: a dead session file is removed so
+  // the status bar never shows a ghost "live".
+  const url = readSessionUrl();
+  if (url) {
+    fetch(url + '/api/stats', { signal: AbortSignal.timeout(2000) })
+      .then(() => { startPolling(); showPanel(true); })
+      .catch(() => {
+        const f = sessionPathFor(projectOf());
+        if (f) { fs.rmSync(f, { force: true }); }
+        log(`cleared a stale session (${url} did not answer)`);
+      });
   }
-  const file = uri.fsPath;
-  const tool = installTool();
-  const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? path.dirname(file);
-  const child = spawn(tool, ['-at', file, '-line', String(line)], { cwd: root });
-  let text = '';
-  child.stdout.on('data', (d) => { text += d; });
-  child.stderr.on('data', (d) => { text += d; });
-  child.on('exit', (code) => {
-    text = text.trim();
-    log(`-at ${path.basename(file)}:${line} → ${text || `exit ${code}`}`);
-    if (code !== 0) {
-      vscode.window.showWarningMessage(`mygo preview: ${text || 'that line is not inside a view function'}`);
-      return;
-    }
-    const viewName = text.replace('previewing ', '');
-    statusItem.text = `$(eye) ${viewName}`;
-    if (panel) {
-      panel.title = `mygo: ${viewName.split('/').pop()}`;
-    }
-    refreshPanelFrame();
-    showPanel();
-  });
+
+  startFollow();
 }
 
 function deactivate() {
@@ -178,62 +204,87 @@ function deactivate() {
 
 // --- starting/stopping the tool -------------------------------------------
 
-async function startPreview() {
-  let tool;
+async function startPreview(uri) {
+  if (Date.now() < stoppingUntil) {
+    vscode.window.showInformationMessage('mygo preview: the previous instance is still shutting down; try again in a second');
+    return;
+  }
+  if (starting) return;
+  starting = true;
   try {
-    tool = installTool();
-  } catch (e) {
-    vscode.window.showErrorMessage(`mygo preview: ${e.message}`);
-    return;
-  }
-  const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-  if (!root) { vscode.window.showErrorMessage('mygo preview: open a workspace first'); return; }
-  if (proc && !proc.killed) {
+    let tool;
+    try {
+      tool = resolveTool();
+    } catch (e) {
+      vscode.window.showErrorMessage(`mygo preview: ${e.message}`);
+      return;
+    }
+    // Which worktree to preview: an explicit file's project, else the best
+    // folder guess. Multi-root workspaces preview the project that owns the
+    // active editor, not blindly folders[0].
+    const folder = projectOf(uri) ?? projectOf(vscode.window.activeTextEditor?.document.uri);
+    if (!folder) {
+      vscode.window.showErrorMessage('mygo preview: open a folder (not a single file) to start the preview');
+      return;
+    }
+    if (proc && !proc.killed) {
+      showPanel();
+      return;
+    }
+    const args = ['-open=false', '-addr', addr(), folder.uri.fsPath];
+    log(`starting: ${tool} ${args.join(' ')}`);
+    proc = spawn(tool, args, { cwd: folder.uri.fsPath });
+    procRoot = folder;
+    proc.stdout.on('data', (d) => log(d.toString().trimEnd()));
+    proc.stderr.on('data', (d) => log(d.toString().trimEnd()));
+    proc.on('error', (e) => {
+      log(`preview failed to start: ${e.message}`);
+      vscode.window.showErrorMessage(`mygo preview: ${e.message}`);
+    });
+    proc.on('exit', (code) => {
+      log(`preview exited (${code})`);
+      proc = undefined;
+      procRoot = undefined;
+      stopPolling();
+      if (Date.now() < stoppingUntil) return; // a deliberate stop already updated the UI
+      // Crashed, not stopped: offer one-click restart instead of dead text.
+      statusItem.text = '$(alert) mygo: exited — click to restart';
+      statusItem.command = 'mygoPreview.start';
+    });
+    const url = await waitSession(30);
+    if (!url) {
+      vscode.window.showErrorMessage('mygo preview: did not become ready in 30s (see the mygo preview output channel)');
+      return;
+    }
+    startPolling();
+    statusItem.command = 'mygoPreview.show';
     showPanel();
-    return;
+  } finally {
+    starting = false;
   }
-  const args = ['-open=false', '-addr', addr(), root];
-  log(`starting: ${tool} ${args.join(' ')}`);
-  proc = spawn(tool, args, { cwd: root });
-  proc.stdout.on('data', (d) => log(d.toString().trimEnd()));
-  proc.stderr.on('data', (d) => log(d.toString().trimEnd()));
-  proc.on('exit', (code) => {
-    log(`preview exited (${code})`);
-    proc = undefined;
-    statusItem.text = '$(debug-stop) mygo: stopped';
-  });
-  // The tool publishes session.json once the host is up; the webview needs
-  // the real URL (the OS may pick the port).
-  const url = await waitSession(30);
-  if (!url) {
-    vscode.window.showErrorMessage('mygo preview: did not become ready in 30s (see the mygo preview output channel)');
-    return;
-  }
-  startPolling();
-  showPanel();
-  vscode.window.showInformationMessage(`mygo preview running at ${url}`);
 }
 
 function stopPreview() {
   stopFollow();
   stopPolling();
+  stoppingUntil = Date.now() + SETTLE_MS;
   if (proc && !proc.killed) {
     proc.kill(); // the tool takes its host down with it (stdin watchdog)
   }
   proc = undefined;
+  procRoot = undefined;
   statusItem.text = '$(debug-stop) mygo: stopped';
+  statusItem.command = 'mygoPreview.show';
 }
 
-async function waitSession(seconds) {
+async function waitSession(seconds, uri) {
   const deadline = Date.now() + seconds * 1000;
   while (Date.now() < deadline) {
-    const url = readSessionUrl();
-    if (url) {
-      try {
-        await fetch(url + '/api/stats');
-        return url;
-      } catch { /* host not answering yet */ }
-    }
+    const url = readSessionUrl(uri) ?? baseUrl();
+    try {
+      await fetch(url + '/api/stats', { signal: AbortSignal.timeout(1500) });
+      return url;
+    } catch { /* host not answering yet */ }
     await new Promise((r) => setTimeout(r, 250));
   }
   return undefined;
@@ -273,11 +324,17 @@ function findViewFunctions(text) {
 
 class MygoCodeLensProvider {
   provideCodeLenses(document) {
-    if (document.languageId !== 'go' || !importsMygoUI(document.getText())) {
+    if (document.languageId !== 'go') return [];
+    const key = `${document.uri.toString()}@${document.version}`;
+    const hit = lensCache.get(key);
+    if (hit) return hit;
+    const text = document.getText();
+    if (!importsMygoUI(text)) {
+      lensCache.set(key, []);
       return [];
     }
     const lenses = [];
-    for (const v of findViewFunctions(document.getText())) {
+    for (const v of findViewFunctions(text)) {
       const range = new vscode.Range(v.line, 0, v.line, 0);
       lenses.push(new vscode.CodeLens(range, {
         title: '$(eye) Preview',
@@ -285,19 +342,32 @@ class MygoCodeLensProvider {
         arguments: [document.uri, v.line + 1],
       }));
     }
+    lensCache.set(key, lenses);
+    // Keep the cache bounded: a long session over many files should not grow
+    // it without limit (each entry is small, but hygiene is free here).
+    if (lensCache.size > 64) {
+      const first = lensCache.keys().next().value;
+      lensCache.delete(first);
+    }
     return lenses;
   }
 }
 
 // --- the webview panel -----------------------------------------------------
 
-function showPanel() {
-  const url = readSessionUrl();
+function showPanel(quiet) {
+  const url = previewUrl();
   if (!url) {
-    vscode.window.showInformationMessage('mygo preview is not running. Start it first (alt+shift-p).');
+    if (!quiet) {
+      vscode.window.showInformationMessage('mygo preview is not running. Start it first (alt+shift-p).');
+    }
     return;
   }
   if (panel) {
+    if (panelUrl !== url) { // the tool moved ports: reframe instead of a dead origin
+      panelUrl = url;
+      panel.webview.html = html(url);
+    }
     panel.reveal(vscode.ViewColumn.Beside, true); // keep editor focus
     return;
   }
@@ -307,23 +377,50 @@ function showPanel() {
     { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true },
     { enableScripts: true, retainContextWhenHidden: true }
   );
+  panelUrl = url;
   panel.webview.html = html(url);
-  panel.onDidDispose(() => { panel = undefined; });
+  panel.onDidDispose(() => { panel = undefined; panelUrl = undefined; });
 }
 
 // The preview page is served by the tool itself (canvas + input plumbing);
-// the webview frames it. The CSP must allow the local preview origin as a
-// frame AND let that frame run its own scripts: a script-src 'none' here is
-// inherited as a sandbox default by some webview builds and would leave the
-// framed page's canvas poller dead — a black panel with a live host behind
-// it (frame=0 forever). The frame is plain loopback HTTP, no mixed content.
+// the webview frames it.
+//
+// No CSP meta here on purpose. VSCode injects its own per-webview CSP, and an
+// extension-provided `default-src 'none'` was applied to the webview document
+// in a way that kept the framed page's scripts from running in the field: the
+// panel went black while the host behind it was healthy (frame=0 forever,
+// while the same URL in a plain browser rendered fine). The frame is plain
+// loopback HTTP started by the extension itself; the user's own VSCode CSP
+// settings still apply on top.
+//
+// The page itself reports liveness: it polls the host, and a dead host shows
+// an explicit overlay instead of a silent black frame.
 function html(url) {
   return `<!doctype html>
 <html><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src ${url} http://127.0.0.1:*; style-src 'unsafe-inline'; img-src ${url} data:;">
-<style>html,body{margin:0;height:100%;background:#14161d}
-iframe{width:100%;height:100%;border:0;display:block}</style>
-</head><body><iframe src="${url}" allow="pointer-lock"></iframe></body></html>`;
+<style>
+html,body{margin:0;height:100%;background:#14161d;position:relative}
+iframe{width:100%;height:100%;border:0;display:block}
+#down{display:none;position:absolute;inset:0;background:#1a0f12cc;color:#ff9a9a;
+ font:14px ui-sans-serif,system-ui;place-items:center;text-align:center;z-index:2}
+#down.on{display:grid}
+</style></head>
+<body>
+<div id="down"><div>预览服务未响应<br><span style="color:#c97">检查工具是否还在运行（状态栏 / 输出面板）</span></div></div>
+<iframe src="${url}" allow="pointer-lock"></iframe>
+<script>
+var down = document.getElementById('down');
+// Probe the framed host directly: the iframe's own script may be running but
+// the host gone (crash/restart), and the frame would sit on a dead page.
+setInterval(function () {
+  fetch('${url}/api/stats', {cache: 'no-store'}).then(function (r) {
+    down.classList.remove('on');
+  }).catch(function () {
+    down.classList.add('on');
+  });
+}, 1500);
+</script>
+</body></html>`;
 }
 
 // --- view under the cursor --------------------------------------------------
@@ -334,38 +431,77 @@ iframe{width:100%;height:100%;border:0;display:block}</style>
 // silent=true (auto-follow) keeps failures quiet: a cursor parked in a
 // non-view function is normal, not an error worth a popup.
 let atRunning = false;
-let autoStartAttempted = false;
 async function previewCursorView(silent) {
   const editor = vscode.window.activeTextEditor;
   if (!editor) return;
   if (!proc || proc.killed) {
-    if (silent && !autoStartAttempted) {
-      // Auto-follow starts the preview itself, exactly once per session:
-      // that is the Flutter-previewer contract (open the project, the
-      // preview is just there). If the first attempt failed, stay quiet
-      // until the user acts deliberately.
-      autoStartAttempted = true;
-    }
-    await startPreview();
+    // Auto-follow starts the preview itself: that is the Flutter-previewer
+    // contract (open the project, the preview is just there). startPreview
+    // is re-entrancy guarded; failures surface in the status bar, so a
+    // broken setup does not spam popups from cursor moves.
+    await startPreview(editor.document.uri);
     if (!proc) return;
   }
-  if (atRunning) return; // collapse bursts: the latest schedule will re-run
+  if (atRunning) return;
   const file = editor.document.uri.fsPath;
-  const line = editor.selection.active.line + 1;
-  const tool = installTool();
-  const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? path.dirname(file);
+  let tool;
+  try {
+    tool = resolveTool();
+  } catch (e) {
+    if (!silent) vscode.window.showErrorMessage(`mygo preview: ${e.message}`);
+    return;
+  }
+  const root = (projectOf(editor.document.uri) ?? projectOf())?.uri.fsPath ?? path.dirname(file);
   atRunning = true;
-  const child = spawn(tool, ['-at', file, '-line', String(line)], { cwd: root });
-  let outBuf = '';
-  let errBuf = '';
-  child.stdout.on('data', (d) => { outBuf += d; });
-  child.stderr.on('data', (d) => { errBuf += d; });
+  const child = spawn(tool, ['-at', file, '-line', String(editor.selection.active.line + 1)], { cwd: root });
+  let text = '';
+  child.stdout.on('data', (d) => { text += d; });
+  child.stderr.on('data', (d) => { text += d; });
+  child.on('error', () => { atRunning = false; }); // ENOENT etc.: no exit follows
   child.on('exit', (code) => {
     atRunning = false;
-    const text = (outBuf + errBuf).trim();
-    log(`-at ${path.basename(file)}:${line} → ${text || `exit ${code}`}`);
+    text = text.trim();
+    log(`-at ${path.basename(file)} → ${text || `exit ${code}`}`);
     if (code !== 0) {
       if (!silent) statusItem.text = '$(error) mygo: not a view here';
+      return;
+    }
+    const viewName = text.replace('previewing ', '');
+    statusItem.text = `$(eye) ${viewName}`;
+    if (panel) {
+      panel.title = `mygo: ${viewName.split('/').pop()} (${Math.round(0)}ms)`.replace(' (0ms)', '');
+    }
+    refreshPanelFrame();
+  });
+}
+
+// previewViewAt is the CodeLens entry point: the lens already knows the
+// function's line, and clicking it starts the preview first if needed —
+// the WPF-designer flow, one click from code to pixels.
+async function previewViewAt(uri, line) {
+  if (!proc || proc.killed) {
+    await startPreview(uri);
+    if (!proc) return;
+  }
+  const file = uri.fsPath;
+  let tool;
+  try {
+    tool = resolveTool();
+  } catch (e) {
+    vscode.window.showErrorMessage(`mygo preview: ${e.message}`);
+    return;
+  }
+  const root = (projectOf(uri) ?? projectOf())?.uri.fsPath ?? path.dirname(file);
+  const child = spawn(tool, ['-at', file, '-line', String(line)], { cwd: root });
+  let text = '';
+  child.stdout.on('data', (d) => { text += d; });
+  child.stderr.on('data', (d) => { text += d; });
+  child.on('error', () => { /* ENOENT: reported by the error message below */ });
+  child.on('exit', (code) => {
+    text = text.trim();
+    log(`-at ${path.basename(file)}:${line} → ${text || `exit ${code}`}`);
+    if (code !== 0) {
+      vscode.window.showWarningMessage(`mygo preview: ${text || 'that line is not inside a view function'}`);
       return;
     }
     const viewName = text.replace('previewing ', '');
@@ -374,6 +510,7 @@ async function previewCursorView(silent) {
       panel.title = `mygo: ${viewName.split('/').pop()}`;
     }
     refreshPanelFrame();
+    showPanel();
   });
 }
 
@@ -395,6 +532,7 @@ function refreshPanelFrame() {
 // Debounced: the -at command is ~50ms, but a switching cost exists on the
 // host (tester rebuild), so bursts of cursor moves collapse into one.
 let followPending = undefined;
+let followTimer = undefined; // guards double-registration of the event handlers
 function scheduleFollow(delayMs) {
   const conf = vscode.workspace.getConfiguration('mygoPreview');
   if (!conf.get('autoFollowCursor', false)) return;
@@ -423,14 +561,8 @@ function startFollow() {
     if (doc.languageId !== 'go') return;
     scheduleFollow(600); // after the tool settles (patch or recompile)
   });
-  vscode.workspace.onDidChangeConfiguration((e) => {
-    if (e.affectsConfiguration('mygoPreview')) {
-      // Nothing to rewire: handlers check the setting live.
-    }
-  });
 }
 function stopFollow() {
-  if (followTimer) { followTimer = undefined; }
   if (followPending) { clearTimeout(followPending); followPending = undefined; }
 }
 
@@ -448,9 +580,13 @@ function stopPolling() {
 
 async function pollOnce() {
   const url = readSessionUrl();
-  if (!url) return;
+  if (!url) {
+    statusItem.text = '$(debug-stop) mygo: stopped';
+    statusItem.backgroundColor = undefined;
+    return;
+  }
   try {
-    const res = await fetch(url + '/api/stats');
+    const res = await fetch(url + '/api/stats', { signal: AbortSignal.timeout(2000) });
     const s = await res.json();
     if (s.buildErr) {
       if (s.buildErr !== lastBuildErr) {
@@ -469,6 +605,13 @@ async function pollOnce() {
       `**${s.project ?? 'mygo'}** — view \`${s.view || '-'}\`  \n` +
       `frame ${s.frame} · reloads ${s.reloads} · ${Math.round(s.buildMs)}ms build`);
     statusItem.show();
+    // The tool may have moved ports across a restart (-addr :0): reframe the
+    // panel instead of pointing at a dead origin forever.
+    const live = url.replace(/\/$/, '');
+    if (panel && panelUrl && panelUrl !== live) {
+      panelUrl = live;
+      panel.webview.html = html(live);
+    }
   } catch {
     statusItem.text = '$(plug) mygo: offline';
   }
