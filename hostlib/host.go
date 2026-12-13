@@ -724,40 +724,43 @@ func (hp *host) switchView(v any) (time.Duration, string) {
 	return time.Since(t0), ""
 }
 
-// fitToContent sizes the focused view's window to the content's bounding box
-// (+12px margin): the CARD then centres the small raster via CSS grid. The
-// margin is 12, not 4, because the content box under-measures slightly —
-// a disabled toggle's right edge sits within a few px of the page colour and
-// the pixel scan misses it, which used to clip the second widget of a row.
-// The window is resized repeatedly until the measurement stops moving
-// (bounded): a resize reflows the layout. The lock must be held by the
-// caller. No top-margin games: mygo lays out from the top-left corner, so
-// padding here would appear as dead space ABOVE the content — the centring
-// is the page's job (body.focus).
+// fitToContent sizes the focused view's window to the content's natural
+// bounding box, measured at the app's own (full) size — where nothing is
+// clipped and the measurement is the truth.
+//
+// Why measure-at-full-size and then only GROW: shrinking the window reflows
+// wrapped layouts (ui.Row.Wrap) into something taller, which the raster can
+// only show clipped — the scan then saturates at the window size and reports
+// "converged" while content is cut off below (the ColorVariant bug: a
+// wrapped button matrix ended up 289x223 with its lower rows cut off).
+// Growing never lies: a raster at size W shows every pixel up to W, so a
+// measured box larger than the window means the content genuinely needs more
+// room. The lock must be held by the caller. No top-margin games: mygo lays
+// out from the top-left corner, so padding here would appear as dead space
+// ABOVE the content — the centring is the page's job (body.focus).
 func (hp *host) fitToContent() {
 	const margin = 12
-	const maxPasses = 6
-	prevW, prevH := float32(0), float32(0)
+	const maxPasses = 5
+	// Pass 1: the natural size, measured where nothing is clipped.
+	bw, bh := hp.contentBox()
+	if bw <= 0 || bh <= 0 {
+		return // an empty view: keep the current size
+	}
+	w := min(bw+margin*2, hp.maxW)
+	h := min(bh+margin*2, hp.maxH)
+	hp.tt.Resize(w, h)
+	hp.w, hp.h = w, h
+	// Verification passes: only GROW. A reflow after the crop can push
+	// content past the new edges (wrapped rows get taller); each pass either
+	// confirms the content fits or widens the window to the measured box.
 	for pass := 0; pass < maxPasses; pass++ {
-		bw, bh := hp.contentBox()
-		newW, newH := bw+margin*2, bh+margin*2
-		if newW > hp.maxW {
-			newW = hp.maxW // never grow past the canvas the app asked for
+		bw, bh = hp.contentBox()
+		needW, needH := min(bw+margin*2, hp.maxW), min(bh+margin*2, hp.maxH)
+		if needW <= hp.w && needH <= hp.h {
+			return // the content fits inside the window: done
 		}
-		if newH > hp.maxH {
-			newH = hp.maxH
-		}
-		if abs32(newW-hp.w) < 2 && abs32(newH-hp.h) < 2 {
-			return // converged
-		}
-		hp.tt.Resize(newW, newH)
-		hp.w, hp.h = newW, newH
-		// The box oscillating back to the previous size is also stable: stop
-		// instead of flip-flopping to the pass cap.
-		if abs32(newW-prevW) < 2 && abs32(newH-prevH) < 2 {
-			return
-		}
-		prevW, prevH = newW, newH
+		hp.tt.Resize(needW, needH)
+		hp.w, hp.h = needW, needH
 	}
 }
 
