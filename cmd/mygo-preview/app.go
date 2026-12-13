@@ -636,6 +636,19 @@ func (g *gen) supervise(cfg *config) error {
 		}
 		g.setChild(cmd, stdinW)
 		g.rememberSources()
+		// Reap the host in the background: without a Wait(), ProcessState
+		// stays nil forever and the supervisor's host-exited check never
+		// fires — a crashed host left the tool waiting on a dead port while
+		// the browser hammered it with SYN_SENT. The wake channel is the
+		// same one the page's rebuild button uses, so the supervisor treats
+		// the death as work and rebuilds.
+		go func() {
+			cmd.Wait()
+			select {
+			case g.wake <- struct{}{}:
+			default:
+			}
+		}()
 		if first {
 			first = false
 			if u := waitSession(g.session, 20*time.Second); u != "" {
