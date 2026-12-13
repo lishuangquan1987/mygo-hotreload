@@ -132,6 +132,35 @@ font-size:11px;padding:1px 6px;margin-right:6px;font-family:Consolas,monospace}
 .case{border-left:2px solid #91caff;padding-left:8px;margin:4px 0}
 .case .lbl{color:#0958d9;font-size:11px;font-family:Consolas,monospace;margin-right:6px}
 .dyn{outline:1px dotted #faad14}
+/* a control whose handler is reproduced only in part (some statements were
+   not compilable): a dashed underline, so the designer knows to check it */
+[data-partial]{text-decoration:underline dashed #faad14;text-underline-offset:3px}
+/* a live guard: the true branch is shown, the other hidden by the runtime */
+.cond.is-true>.badge{background:#f6ffed;color:#389e0d;border-color:#b7eb8f}
+.cond.is-false>.badge{background:#fafafa;color:#8c8c8c;border-color:#d9d9d9}
+.cond>.badge{border:1px solid transparent}
+.ant-toast{position:fixed;left:50%;top:24px;transform:translateX(-50%);background:#fff;border:1px solid var(--border);
+box-shadow:0 6px 16px rgba(0,0,0,.08);border-radius:8px;padding:9px 12px;font-size:14px;z-index:9}
+/* item families: ant.Collapse / Steps / Tabs / Timeline items */
+.ant-collapse{border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.ant-collapse>.ant-item{border-bottom:1px solid var(--border);padding:12px 16px}
+.ant-collapse>.ant-item:last-child{border-bottom:none}
+.ant-collapse>.ant-item>.hd{font-weight:500;display:block;margin-bottom:4px}
+.ant-item .sub{color:var(--text2);font-size:12px;display:block;margin-bottom:4px}
+.ant-steps{display:flex;gap:24px}
+.ant-steps>.ant-item{flex:1;position:relative;padding-left:28px}
+.ant-steps>.ant-item::before{content:"";position:absolute;left:0;top:2px;width:20px;height:20px;border-radius:50%;
+border:1px solid var(--border);background:#fff}
+.ant-steps>.ant-item:first-child::before{background:var(--primary);border-color:var(--primary)}
+.ant-tabs{display:flex;gap:24px;border-bottom:1px solid var(--border);padding:0 16px}
+.ant-tabs>.ant-item{padding:8px 0;margin-bottom:-1px;border-bottom:2px solid transparent;color:var(--text2)}
+.ant-tabs>.ant-item:first-child{color:var(--primary);border-bottom-color:var(--primary)}
+.ant-timeline{padding-left:8px}
+.ant-timeline>.ant-item{position:relative;padding:0 0 16px 24px}
+.ant-timeline>.ant-item::before{content:"";position:absolute;left:2px;top:5px;width:8px;height:8px;border-radius:50%;
+background:var(--primary)}
+.ant-timeline>.ant-item::after{content:"";position:absolute;left:5px;top:16px;bottom:-2px;width:1px;background:var(--border)}
+.ant-timeline>.ant-item:last-child::after{display:none}
 /* site shell */
 body.site{display:flex}
 body.site .side{width:280px;background:#001529;color:#fff;padding:12px 0;overflow:auto;height:100vh;flex:none}
@@ -141,8 +170,88 @@ body.site .side a:hover,body.site .side a.on{background:#1677ff;color:#fff}
 body.site main{flex:1;padding:0}
 body.site iframe{width:100%;height:100vh;border:none;background:#fff}
 body.site .stat{position:fixed;bottom:8px;right:12px;background:#fff;border:1px solid var(--border);
-border-radius:6px;padding:6px 10px;font-size:12px;color:#666}
+ border-radius:6px;padding:6px 10px;font-size:12px;color:#666}
 `
+
+// runtimeJS is the page's runtime: it owns the state cells the view declared
+// and re-evaluates the compiled expressions after every change, so a guard
+// (`if *saved`), a bound text (`fmt.Sprintf("%d", *n)`) and a click handler
+// (`*saved = true`) behave as the Go code says they do.
+//
+// Expressions arrive as source text in data-* attributes and are compiled
+// once with `new Function`; the state object is the only free variable they
+// see. Nothing here talks to a server: the page is self-contained.
+const runtimeJS = `(function(){
+'use strict';
+var body=document.querySelector('.pg-body');if(!body)return;
+var cells=JSON.parse(body.getAttribute('data-state')||'[]');
+var S={};cells.forEach(function(c){S[c.n]=c.v;});
+// Compiled code sees exactly one free variable, the state object S. Cells are
+// therefore read and written as S.s_name: an assignment lands in S itself,
+// which a function parameter never would (arguments are copies).
+function compile(src,body){try{return new Function('S',body);}catch(e){return null;}}
+function compileExpr(src){return compile(src,'return ('+src+');');}
+function compileStmts(src){return compile(src,src);}
+function call(f){try{return f(S);}catch(e){return undefined;}}
+// Live nodes are found once; expressions are compiled lazily and cached on
+// the element so re-renders do not re-parse.
+var conds=[],texts=[],counts=[],binds=[];
+function attr(el,k){var v=el.getAttribute(k);if(!v)return null;var f=el['_'+k];if(!f){f=(k==='data-click'||k==='data-bind-input')?compileStmts(v):compileExpr(v);el['_'+k]=f;}return f;}
+function collect(){
+	conds=[];texts=[];counts=[];binds=[];
+	var all=body.querySelectorAll('[data-cond],[data-text],[data-count],[data-bind]');
+	for(var i=0;i<all.length;i++){var el=all[i];
+		if(el.hasAttribute('data-cond'))conds.push(el);
+		if(el.hasAttribute('data-text'))texts.push(el);
+		if(el.hasAttribute('data-count'))counts.push(el);
+		if(el.hasAttribute('data-bind'))binds.push(el);}
+}
+function render(){
+	// guards: show the branch that is true, hide the other(s)
+	conds.forEach(function(el){var f=attr(el,'data-cond');var ok=!!call(f);
+		var kids=el.children;for(var i=0;i<kids.length;i++){var k=kids[i];if(!k.hasAttribute('data-case'))continue;
+			var lbl=k.getAttribute('data-case');var show=(ok&&lbl==='then')||(!ok&&lbl==='else');
+			k.style.display=show?'':'none';}
+		el.classList.toggle('is-true',ok);el.classList.toggle('is-false',!ok);
+	});
+	texts.forEach(function(el){var f=attr(el,'data-text');var v=call(f);
+		if(v!==null&&v!==undefined)el.textContent=String(v);});
+	counts.forEach(function(el){
+		var f=attr(el,'data-count');var n=Math.max(0,Math.floor(call(f)||0));
+		if(n>50)n=50;
+		var tmpl=el.querySelector('.loop-body');if(!tmpl)return;
+		if(!el._tmpl)el._tmpl=tmpl.innerHTML;
+		var out='';for(var i=0;i<n;i++)out+=el._tmpl;tmpl.innerHTML=out;});
+	binds.forEach(function(el){var f=attr(el,'data-bind');var v=call(f);
+		// Do not overwrite the field the user is typing in: its value IS the
+		// state until focus moves on. (A test that dispatches 'input' without
+		// focusing relies on the same rule.)
+		if(lastEdited!==el&&document.activeElement!==el&&el.value!==String(v))el.value=v===null||v===undefined?'':String(v);});
+	paint();
+}
+var lastEdited=null;
+var toast=document.createElement('div');toast.className='ant-toast';toast.style.display='none';document.body.appendChild(toast);
+var M={toast:function(t){toast.textContent=t;toast.style.display='';clearTimeout(M._t);M._t=setTimeout(function(){toast.style.display='none';},1800);}};
+function paint(){window.__state=S;}
+// clicks: run the handler statements with the live state
+body.addEventListener('click',function(ev){
+	var el=ev.target.closest('[data-click]');if(!el)return;
+	var f=attr(el,'data-click');if(!f)return;
+	ev.preventDefault();
+	call(f);
+	render();
+});
+// two-way text inputs: typing writes the cell
+body.addEventListener('input',function(ev){
+	var el=ev.target.closest('[data-bind]');if(!el)return;
+	// data-bind holds an expression naming the cell; write through S
+	var expr=el.getAttribute('data-bind');var m=/^S\.(\w+)$/.exec(expr);if(!m)return;
+	lastEdited=el;
+	S[m[1]]=el.value;render();
+});
+collect();render();
+window.__frame={state:S,rerender:render};
+})();`
 
 // render writes the site: one page per view function + an index with a
 // sidebar, an iframe, and a coverage footer.
@@ -191,17 +300,29 @@ func (a *analyzer) render() error {
 	sb.WriteString("<!doctype html><html><head><meta charset='utf-8'><title>" + htmlEsc(a.opts.Title) + " — wireframe</title>")
 	sb.WriteString("<style>" + siteCSS + "</style></head><body class='site'><nav class='side'>")
 	sb.WriteString("<div style='padding:10px 16px;font-weight:600;font-size:15px'>" + htmlEsc(a.opts.Title) + "</div>")
-	for _, g := range order {
-		sb.WriteString("<div class='grp'>" + htmlEsc(g) + "</div>")
-		for _, p := range groups[g] {
-			on := ""
-			if p == pages[0] {
-				on = " class='on'"
+	if len(pages) == 0 {
+		// No view function found (e.g. a project whose views are mygo v1
+		// method values without a *ui.Context): say so instead of crashing —
+		// the frame tool must not die on a project shape it does not fit.
+		sb.WriteString("<div class='grp' style='color:#c9a26d'>没有发现 func(*ui.Context) 视图</div>")
+		sb.WriteString("<div style='color:#8c9db3;padding:8px 16px;font-size:12px'>这个项目的视图不符合 mygo-frame 支持的形状（可能是 mygo v1 的方法视图）。请改用 mygo-preview 真实渲染。</div>")
+	} else {
+		for _, g := range order {
+			sb.WriteString("<div class='grp'>" + htmlEsc(g) + "</div>")
+			for _, p := range groups[g] {
+				on := ""
+				if p == pages[0] {
+					on = " class='on'"
+				}
+				sb.WriteString(fmt.Sprintf("<a href='%s'%s target='frame'>%s</a>", p.file, on, htmlEsc(shortFn(p.name))))
 			}
-			sb.WriteString(fmt.Sprintf("<a href='%s'%s target='frame'>%s</a>", p.file, on, htmlEsc(shortFn(p.name))))
 		}
 	}
-	sb.WriteString("</nav><main><iframe name='frame' src='" + pages[0].file + "'></iframe></main>")
+	if len(pages) > 0 {
+		sb.WriteString("</nav><main><iframe name='frame' src='" + pages[0].file + "'></iframe></main>")
+	} else {
+		sb.WriteString("</nav><main><div style='padding:40px;color:#666'>无可渲染页面</div></main>")
+	}
 
 	// coverage footer: every call lands in exactly one bucket, so this is exact.
 	sb.WriteString(fmt.Sprintf("<div class='stat'>视图 %d · 组件调用 %d（已渲染 %d · 非视觉跳过 %d）"+
@@ -220,10 +341,31 @@ func pageHTML(name string, root *Node) string {
 	b.WriteString("<!doctype html><html><head><meta charset='utf-8'><title>" + htmlEsc(name) + "</title>")
 	b.WriteString("<style>" + siteCSS + "</style></head><body><div class='pg'>")
 	b.WriteString(fmt.Sprintf("<div style='color:#8c8c8c;font-size:11px;font-family:Consolas,monospace;margin-bottom:8px'>%s</div>", htmlEsc(name)))
+	b.WriteString("<div class='pg-body' data-state=\"" + htmlEsc(stateJSON(root)) + "\">")
 	for _, c := range root.Children {
 		b.WriteString(renderNode(c))
 	}
-	b.WriteString("</div></body></html>")
+	b.WriteString("</div></div>")
+	b.WriteString("<script>" + runtimeJS + "</script>")
+	b.WriteString("</body></html>")
+	return b.String()
+}
+
+// stateJSON serialises the page's declared cells for the runtime: their
+// names, initial values and kinds.
+func stateJSON(root *Node) string {
+	if root.Live == nil {
+		return "[]"
+	}
+	var b strings.Builder
+	b.WriteByte('[')
+	for i, c := range root.Live.cells {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `{"n":%q,"k":%q,"v":%s,"t":%q}`, strings.TrimPrefix(c.name, "S."), c.key, c.init, c.typ)
+	}
+	b.WriteByte(']')
 	return b.String()
 }
 
@@ -238,25 +380,26 @@ func renderNode(n *Node) string {
 	if n.Dyn {
 		dyn = " dyn"
 	}
+	live := liveAttrs(n)
 	switch n.Comp {
 	case "row", "col", "box", "space", "scroll", "grid", "page":
-		return fmt.Sprintf(`<div class="%s %s%s" style="%s">%s</div>`, n.Comp, cls, dyn, htmlEsc(style), inner)
+		return fmt.Sprintf(`<div class="%s %s%s" style="%s"%s>%s</div>`, n.Comp, cls, dyn, htmlEsc(style), live, inner)
 	case "text":
-		return fmt.Sprintf(`<span class="t%s" style="%s">%s</span>`, dyn, htmlEsc(style), htmlEsc(n.Text))
+		return fmt.Sprintf(`<span class="t%s" style="%s"%s>%s</span>`, dyn, htmlEsc(style), live, htmlEsc(n.Text))
 	case "paragraph":
-		return fmt.Sprintf(`<p class="ant-p%s" style="%s">%s</p>`, dyn, htmlEsc(style), htmlEsc(n.Text))
+		return fmt.Sprintf(`<p class="ant-p%s" style="%s"%s>%s</p>`, dyn, htmlEsc(style), live, htmlEsc(n.Text))
 	case "title":
-		return fmt.Sprintf(`<h3 class="%s %s%s" style="%s">%s</h3>`, n.Comp, cls, dyn, htmlEsc(style), htmlEsc(n.Text))
+		return fmt.Sprintf(`<h3 class="%s %s%s" style="%s"%s>%s</h3>`, n.Comp, cls, dyn, htmlEsc(style), live, htmlEsc(n.Text))
 	case "button":
 		dis := ""
 		if _, ok := n.Attr["disabled"]; ok {
 			dis = " disabled"
 			style += ";opacity:.5"
 		}
-		return fmt.Sprintf(`<button class="ant-btn %s%s" style="%s"%s>%s</button>`, cls, dyn, htmlEsc(style), dis, htmlEsc(n.Text))
+		return fmt.Sprintf(`<button class="ant-btn %s%s" style="%s"%s%s>%s</button>`, cls, dyn, htmlEsc(style), dis, live, htmlEsc(n.Text))
 	case "input":
 		ph, _ := n.Attr["placeholder"]
-		return fmt.Sprintf(`<input class="ant-input%s" placeholder="%s" style="%s"%s>`, dyn, htmlEsc(ph), htmlEsc(style), disAttr(n))
+		return fmt.Sprintf(`<input class="ant-input%s" placeholder="%s" style="%s"%s%s>`, dyn, htmlEsc(ph), htmlEsc(style), disAttr(n), live)
 	case "select":
 		return fmt.Sprintf(`<select class="ant-select%s" style="%s"><option>▾ %s</option></select>`, dyn, htmlEsc(style), htmlEsc(n.Text))
 	case "tag":
@@ -308,17 +451,37 @@ func renderNode(n *Node) string {
 			label += "(" + htmlEsc(n.Args) + ")"
 		}
 		return fmt.Sprintf(`<div class="gcomp%s" style="%s"><span class="glabel">%s</span>%s</div>`, dyn, htmlEsc(style), label, inner)
-	case "list", "table", "tabs", "steps", "tooltip", "select2":
+	case "collapse", "steps", "tabs", "timeline":
+		if len(n.Children) == 0 {
+			return fmt.Sprintf(`<div class="ph%s" style="%s">%s · %s</div>`, dyn, htmlEsc(style), htmlEsc(n.Tag), htmlEsc(n.Args))
+		}
+		return fmt.Sprintf(`<div class="ant-%s %s%s" style="%s">%s</div>`, n.Comp, cls, dyn, htmlEsc(style), inner)
+	case "item":
+		sub := ""
+		for _, k := range []string{"data-description", "data-subtitle"} {
+			if d := n.Attr[k]; d != "" {
+				sub = fmt.Sprintf(`<span class="sub">%s</span>`, htmlEsc(d))
+				break
+			}
+		}
+		text := ""
+		if n.Text != "" {
+			text = fmt.Sprintf(`<span class="hd"%s>%s</span>`, live, htmlEsc(n.Text))
+		}
+		return fmt.Sprintf(`<div class="ant-item%s" style="%s">%s%s%s</div>`, dyn, htmlEsc(style), text, sub, inner)
+	case "list", "table", "tooltip", "select2":
 		return fmt.Sprintf(`<div class="ph%s" style="%s">%s · %s</div>`, dyn, htmlEsc(style), htmlEsc(n.Tag), htmlEsc(n.Args))
 	default:
 		if n.Kind == "cond" {
-			return fmt.Sprintf(`<div class="cond%s"><span class="badge">if %s</span>%s</div>`, dyn, htmlEsc(n.Label), inner)
+			// A live guard shows only the branch that is true now; a guard the
+			// page cannot evaluate shows both branches labelled, as before.
+			return fmt.Sprintf(`<div class="cond%s"%s><span class="badge">if %s</span>%s</div>`, dyn, live, htmlEsc(n.Label), inner)
 		}
 		if n.Kind == "loop" {
-			return fmt.Sprintf(`<div class="loop%s"><span class="badge">for %s</span>%s</div>`, dyn, htmlEsc(n.Label), inner)
+			return fmt.Sprintf(`<div class="loop%s"%s><span class="badge">for %s</span><span class="loop-body">%s</span></div>`, dyn, live, htmlEsc(n.Label), inner)
 		}
 		if n.Kind == "case" {
-			return fmt.Sprintf(`<div class="case%s"><span class="lbl">%s</span>%s</div>`, dyn, htmlEsc(n.Label), inner)
+			return fmt.Sprintf(`<div class="case%s"%s><span class="lbl">%s</span>%s</div>`, dyn, live, htmlEsc(n.Label), inner)
 		}
 		if n.Kind == "ph" || n.Comp == "" {
 			args := n.Args
@@ -339,6 +502,32 @@ func disAttr(n *Node) string {
 		return " readonly"
 	}
 	return ""
+}
+
+// liveAttrs emits the data-* attributes the page runtime acts on. Each is a
+// JS expression compiled by live.go; the runtime evaluates it against the
+// page's state object (see runtimeJS). Empty when the node is static.
+func liveAttrs(n *Node) string {
+	var b strings.Builder
+	if n.Cond != "" {
+		fmt.Fprintf(&b, ` data-cond="%s"`, htmlEsc(n.Cond))
+	}
+	if n.TextJS != "" {
+		fmt.Fprintf(&b, ` data-text="%s"`, htmlEsc(n.TextJS))
+	}
+	if n.OnClick != "" {
+		fmt.Fprintf(&b, ` data-click="%s"`, htmlEsc(n.OnClick))
+	}
+	if n.Count != "" {
+		fmt.Fprintf(&b, ` data-count="%s"`, htmlEsc(n.Count))
+	}
+	if n.Bind != "" {
+		fmt.Fprintf(&b, ` data-bind="%s"`, htmlEsc(n.Bind))
+	}
+	if n.Kind == "case" {
+		fmt.Fprintf(&b, ` data-case="%s"`, htmlEsc(n.Label))
+	}
+	return b.String()
 }
 
 func attrStyle(m map[string]string) string {

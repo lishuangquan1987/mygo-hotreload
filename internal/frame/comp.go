@@ -130,8 +130,19 @@ func applyAnt(n *Node, tag string, args []ast.Expr, sc *scope, w *walker) {
 		}
 	case "Paragraph":
 		n.Comp = "paragraph"
+		if len(args) >= 2 {
+			setText(n, args[1], sc, w)
+		}
 	case "TextInput":
 		n.Comp = "input"
+		// The second argument is the binding: a ui.Local cell (*string). The
+		// page writes typed text straight into that cell, so a view that
+		// renders the cell elsewhere updates as the user types.
+		if len(args) >= 2 {
+			if js, ok := w.bindTarget(args[1], sc); ok {
+				n.Bind = js
+			}
+		}
 	case "Tag":
 		n.Comp = "tag"
 	case "Title":
@@ -191,9 +202,16 @@ func applyAnt(n *Node, tag string, args []ast.Expr, sc *scope, w *walker) {
 	case "Space":
 		n.Comp = "space"
 	case "Card":
-		if len(args) >= 3 {
-			if fn, ok := args[2].(*ast.FuncLit); ok {
+		if len(args) >= 2 {
+			setText(n, args[1], sc, w)
+		}
+		// The body is the first plain func literal among the arguments; its
+		// position varies with how many options precede it (CardExtra and
+		// CardActions take funcs too, but they are option calls, not literals).
+		for _, a := range args[1:] {
+			if fn, ok := a.(*ast.FuncLit); ok {
 				w.walkBlock(fn.Body, n, sc)
+				break
 			}
 		}
 		n.Comp = "card"
@@ -233,8 +251,16 @@ func applyAnt(n *Node, tag string, args []ast.Expr, sc *scope, w *walker) {
 		n.Comp = "table"
 	case "Tabs":
 		n.Comp = "tabs"
+		walkStructItems(n, args, sc, w)
 	case "Steps":
 		n.Comp = "steps"
+		walkStructItems(n, args, sc, w)
+	case "Timeline":
+		n.Comp = "timeline"
+		walkStructItems(n, args, sc, w)
+	case "Collapse":
+		n.Comp = "collapse"
+		walkStructItems(n, args, sc, w)
 	}
 	// trailing options: ant.Primary(), ant.Danger(), ant.Size(…), …
 	for _, a := range args {
@@ -242,8 +268,34 @@ func applyAnt(n *Node, tag string, args []ast.Expr, sc *scope, w *walker) {
 		if !ok {
 			continue
 		}
-		if sel, ok2 := call.Fun.(*ast.SelectorExpr); ok2 && strings.HasPrefix(sel.Sel.Name, "OnClick") {
-			continue // behavior, not looks
+		sel, ok2 := call.Fun.(*ast.SelectorExpr)
+		if !ok2 {
+			continue
+		}
+		if sel.Sel.Name == "OnClick" || sel.Sel.Name == "OnChange" {
+			// The handler is behaviour the page can run: compile its body so
+			// clicking the control moves the same state the Go code would.
+			for _, h := range call.Args {
+				if fn, ok := h.(*ast.FuncLit); ok {
+					if js, ok, partial := w.stmtsJSPartial(fn.Body.List, sc); ok {
+						if n.OnClick == "" {
+							n.OnClick = js
+						} else {
+							n.OnClick = n.OnClick + ";" + js
+						}
+						if partial {
+							// Statements were left out: the control moves the
+							// state it can, and says the rest is not reproduced.
+							n.Dyn = true
+							n.Attr["data-partial"] = "1"
+						}
+					} else {
+						n.Dyn = true
+						n.Args = strings.TrimSpace(n.Args + " «onClick»")
+					}
+				}
+			}
+			continue
 		}
 		applyOption(n, call, sc, w)
 	}
@@ -292,6 +344,81 @@ func signatureRender(n *Node, args []ast.Expr, sc *scope, w *walker) {
 	}
 }
 
+// walkStructItems renders components that take a slice of item structs —
+// ant.Collapse(c, []ant.CollapseItem{{Header: "…", Content: func(){…}}}),
+// Steps, Tabs, Timeline. Each struct literal becomes one child node: a string
+// field becomes its text (Header/Title/Label/Description), a func field
+// becomes its subtree (Content/Children/Body). This is the shape the whole
+// ant "list of items" family shares, so one walker covers them all.
+func walkStructItems(n *Node, args []ast.Expr, sc *scope, w *walker) {
+	for _, a := range args {
+		lit, ok := itemSlice(a, sc)
+		if !ok {
+			continue
+		}
+		for _, el := range lit.Elts {
+			// ant.Step("填写信息"): the item is a constructor call whose
+			// string argument is the label.
+			if call, ok := el.(*ast.CallExpr); ok {
+				if len(call.Args) >= 1 {
+					if v, okv := evalExpr(call.Args[0], sc, w); okv {
+						n.Children = append(n.Children, &Node{Kind: "container", Comp: "item", Tag: n.Tag + "[]",
+							Attr: map[string]string{}, Text: v})
+						continue
+					}
+				}
+				continue
+			}
+			item, ok := el.(*ast.CompositeLit)
+			if !ok {
+				continue
+			}
+			child := &Node{Kind: "container", Comp: "item", Tag: n.Tag + "[]", Attr: map[string]string{}}
+			for _, f := range item.Elts {
+				kv, ok := f.(*ast.KeyValueExpr)
+				if !ok {
+					continue
+				}
+				key, _ := kv.Key.(*ast.Ident)
+				if key == nil {
+					continue
+				}
+				switch key.Name {
+				case "Header", "Title", "Label", "Description", "SubTitle":
+					if v, ok := evalExpr(kv.Value, sc, w); ok {
+						if child.Text == "" {
+							child.Text = v
+						} else {
+							child.Attr["data-"+strings.ToLower(key.Name)] = v
+						}
+					} else if js, ok := w.expr(kv.Value, sc); ok {
+						child.TextJS = js
+						child.Dyn = true
+					}
+				case "Content", "Children", "Body":
+					if fn, ok := kv.Value.(*ast.FuncLit); ok {
+						w.walkBlock(fn.Body, child, sc)
+					}
+				}
+			}
+			n.Children = append(n.Children, child)
+		}
+	}
+}
+
+// itemSlice resolves the slice-of-items argument: a composite literal, or an
+// identifier bound to one earlier in the same function (items := []ant.X{…}).
+func itemSlice(a ast.Expr, sc *scope) (*ast.CompositeLit, bool) {
+	switch x := a.(type) {
+	case *ast.CompositeLit:
+		return x, true
+	case *ast.Ident:
+		if def, ok := sc.vars[x.Name]; ok && def.lit != nil {
+			return def.lit, true
+		}
+	}
+	return nil, false
+}
 
 // applyOption maps an option constructor onto the node.
 func applyOption(n *Node, call *ast.CallExpr, sc *scope, w *walker) {
@@ -375,6 +502,15 @@ func setText(n *Node, e ast.Expr, sc *scope, w *walker) {
 	if v, ok := evalExpr(e, sc, w); ok {
 		n.Text = v
 		n.Dyn = false
+		return
+	}
+	// Dynamic text: when the expression is one the page runtime can evaluate
+	// over the declared state (*count, fmt.Sprintf("%d", *n), name + "!"),
+	// compile it so the text tracks the state instead of freezing.
+	if js, ok := w.expr(e, sc); ok {
+		n.TextJS = js
+		n.Dyn = true
+		n.Text = "«" + w.exprText(e) + "»" // static fallback before the runtime runs
 		return
 	}
 	n.Text = "«" + w.exprText(e) + "»"

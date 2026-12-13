@@ -30,7 +30,20 @@ type Node struct {
 	Label    string // source text of a condition / loop header
 	Args     string // summarized args for placeholders
 	Children []*Node
-	Dyn      bool // runtime-dependent somewhere inside
+	Dyn      bool              // runtime-dependent somewhere inside
+	Live     *compState        // page root only: the cells this page declares
+	lit      *ast.CompositeLit // a slice literal bound to this name (items := []T{…})
+
+	// Live parts, compiled for the page runtime (see live.go). A node with
+	// any of these re-renders when the state it reads changes.
+	//
+	//   Cond    JS boolean: only the matching branch is shown
+	//   TextJS  JS string: the node's text, re-evaluated on every change
+	//   Count   JS number: iterations of a loop
+	//   OnClick JS statements run when the control is activated
+	//   Bind    name of the cell a text input writes into (two-way)
+	//   Cell    the ui.Local cell a text node reads (*x)
+	Cond, TextJS, Count, OnClick, Bind, Cell string
 }
 
 type scope struct {
@@ -38,14 +51,15 @@ type scope struct {
 	vars   map[string]*Node
 	a      *analyzer
 	pkg    *packages.Package
+	state  *compState // the page's declared state cells and handlers
 }
 
 func (s *scope) child() *scope {
-	return &scope{parent: s, vars: map[string]*Node{}, a: s.a, pkg: s.pkg}
+	return &scope{parent: s, vars: map[string]*Node{}, a: s.a, pkg: s.pkg, state: s.state}
 }
 
 func (s *scope) varScope() *scope {
-	return &scope{parent: s, vars: map[string]*Node{}, a: s.a, pkg: s.pkg}
+	return &scope{parent: s, vars: map[string]*Node{}, a: s.a, pkg: s.pkg, state: s.state}
 }
 
 func (s *scope) get(name string) (*Node, bool) {
@@ -70,8 +84,9 @@ func (a *analyzer) newWalker() *walker {
 // walkFunc renders one view function's body into nodes.
 func (w *walker) walkFunc(v *viewFunc) *Node {
 	root := &Node{Kind: "page", Comp: "page", Tag: v.name}
-	sc := &scope{vars: map[string]*Node{}, a: w.a, pkg: v.pkg}
+	sc := &scope{vars: map[string]*Node{}, a: w.a, pkg: v.pkg, state: newCompState()}
 	w.stmts(v.decl.Body.List, root, sc)
+	root.Live = sc.state
 	return root
 }
 
@@ -84,7 +99,23 @@ func (w *walker) stmts(stmts []ast.Stmt, parent *Node, sc *scope) {
 func (w *walker) stmt(s ast.Stmt, parent *Node, sc *scope) {
 	switch st := s.(type) {
 	case *ast.AssignStmt:
+		// saved := ui.Local(row, "key", func() bool { return false })
+		// declares a state cell the rest of the view reads through *saved.
+		if len(st.Lhs) == 1 && len(st.Rhs) == 1 {
+			if id, ok := st.Lhs[0].(*ast.Ident); ok && w.declareLocal(id.Name, st.Rhs[0], sc) {
+				return
+			}
+		}
 		for i, rhs := range st.Rhs {
+			// items := []ant.StepItem{…} is not an element; it is data a
+			// later ant.Steps(c, cur, items) renders. Remember the literal
+			// under the name so the component walker can find it.
+			if lit, ok := rhs.(*ast.CompositeLit); ok && len(st.Lhs) == 1 && i == 0 {
+				if id, ok := st.Lhs[0].(*ast.Ident); ok && id.Name != "_" {
+					sc.vars[id.Name] = &Node{Kind: "data", Tag: "slice", lit: lit}
+					continue
+				}
+			}
 			call, ok := rhs.(*ast.CallExpr)
 			if !ok {
 				continue
@@ -115,6 +146,10 @@ func (w *walker) stmt(s ast.Stmt, parent *Node, sc *scope) {
 			w.stmt(st.Init, parent, sc)
 		}
 		n := &Node{Kind: "cond", Label: w.exprText(st.Cond)}
+		if js, ok := w.expr(st.Cond, sc); ok {
+			n.Cond = js // a live guard: the page shows the branch that is true now
+			n.Dyn = true
+		}
 		then := &Node{Kind: "case", Label: "then"}
 		w.walkBlock(st.Body, then, sc)
 		n.Children = append(n.Children, then)
@@ -131,11 +166,15 @@ func (w *walker) stmt(s ast.Stmt, parent *Node, sc *scope) {
 		w.a.st.Cond++
 	case *ast.ForStmt:
 		n := &Node{Kind: "loop", Label: w.exprText(st.Cond)}
+		w.setLoopCount(n, st.Cond, sc)
 		w.walkBlock(st.Body, n, sc)
 		parent.Children = append(parent.Children, n)
 		w.a.st.Loop++
 	case *ast.RangeStmt:
 		n := &Node{Kind: "loop", Label: w.rangeLabel(st)}
+		if js, ok := w.rangeCount(st.X, sc); ok {
+			n.Count = js
+		}
 		w.walkBlock(st.Body, n, sc)
 		parent.Children = append(parent.Children, n)
 		w.a.st.Loop++
@@ -154,6 +193,19 @@ func (w *walker) stmt(s ast.Stmt, parent *Node, sc *scope) {
 			parent.Children = append(parent.Children, n)
 		}
 		w.a.st.Cond++
+	}
+}
+
+// setLoopCount compiles `i < n` of a counting for loop to the page runtime
+// when n is a literal or a state cell, so the loop shows the right number
+// of iterations (and re-counts when the cell changes).
+func (w *walker) setLoopCount(n *Node, cond ast.Expr, sc *scope) {
+	bin, ok := cond.(*ast.BinaryExpr)
+	if !ok || bin.Op != token.LSS {
+		return
+	}
+	if js, ok := w.expr(bin.Y, sc); ok {
+		n.Count = js
 	}
 }
 
@@ -267,6 +319,11 @@ func (w *walker) resolveCall(call *ast.CallExpr, sc *scope) (string, string, boo
 	id, ok := sel.X.(*ast.Ident)
 	if !ok {
 		return "", "", false, false
+	}
+	// Without type info (a parse-only walk, as in tests) fall back to the
+	// identifier: ui.* is the native layer, anything else a library pack.
+	if sc.pkg == nil || sc.pkg.TypesInfo == nil {
+		return id.Name, sel.Sel.Name, id.Name == "ui", true
 	}
 	obj, ok := sc.pkg.TypesInfo.Uses[id]
 	if !ok {
@@ -423,7 +480,6 @@ func (a *analyzer) resolveFunc(p *packages.Package, call *ast.CallExpr) (string,
 	}
 	return path, nil, false
 }
-
 
 // shortArgs summarizes a call's arguments for placeholder text.
 func shortArgs(args []ast.Expr) string {

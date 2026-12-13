@@ -1,0 +1,438 @@
+package frame
+
+// live.go: expressions and statements that depend on runtime state, compiled
+// to JavaScript for the page's runtime.
+//
+// The wireframe is a *design-time render*, not a screenshot: a page whose
+// button is wired to `if *saved` must actually react when the button is
+// clicked, or the designer cannot tell whether the wiring is right. So the
+// walker records the small language mygo view code uses for state —
+// ui.Local cells, `*x = v` / `*x = !*x` assignments, `if *x` / `if !*x` /
+// `if x != nil` guards, `for range` over a literal or a counted range — and
+// this file compiles it to JS expressions the page evaluates against a plain
+// state object. Everything that cannot be compiled honestly stays a labeled
+// placeholder («expr»): runtime values are never invented.
+
+import (
+	"fmt"
+	"go/ast"
+	"go/token"
+	"strconv"
+	"strings"
+)
+
+// cell is one ui.Local state cell declared in a view.
+type cell struct {
+	name string // JS identifier, unique per page
+	key  string // the ui.Local key, for display
+	init string // JS literal for the initial value
+	typ  string // "string" | "bool" | "number" | "nil" | ""
+}
+
+// compState is what a page's runtime needs: the declared cells and the
+// functions that update them (one per compiled handler body).
+type compState struct {
+	cells   []*cell
+	cellsBy map[string]*cell // go variable name -> cell
+	fnSeq   int
+}
+
+func newCompState() *compState {
+	return &compState{cellsBy: map[string]*cell{}}
+}
+
+// declareCell registers `name = ui.Local(e, key, init)` as a state cell.
+// init is the literal the view returns from the initializer.
+func (cs *compState) declareCell(name, key, init string) *cell {
+	typ := "nil"
+	switch {
+	case init == "":
+		init, typ = `""`, "string"
+	case init == "true" || init == "false":
+		typ = "bool"
+	case init == "nil":
+		typ = "nil"
+	default:
+		if _, err := strconv.ParseFloat(init, 64); err == nil {
+			typ = "number"
+		} else if strings.HasPrefix(init, `"`) {
+			typ = "string"
+		}
+	}
+	c := &cell{name: "s_" + name, key: key, init: init, typ: typ}
+	// Compiled expressions read and write cells through the state object
+	// (S.s_saved), never as parameters: new Function receives *copies* of its
+	// arguments, so an assignment to a parameter would silently miss S.
+	c.name = "S.s_" + name
+	cs.cells = append(cs.cells, c)
+	cs.cellsBy[name] = c
+	return c
+}
+
+// cellFor returns the cell a Go variable refers to, or nil.
+func (cs *compState) cellFor(name string) *cell { return cs.cellsBy[name] }
+
+// declareLocal recognises `name := ui.Local(e, key, init)` and registers the
+// cell. The initializer must be a func literal returning a literal; a cell
+// whose initial value is computed is still declared (with null) so reads of
+// *name resolve, but the page shows it as dynamic.
+func (w *walker) declareLocal(name string, rhs ast.Expr, sc *scope) bool {
+	call, ok := rhs.(*ast.CallExpr)
+	if !ok || len(call.Args) < 3 {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Local" {
+		return false
+	}
+	if pkg, _ := sel.X.(*ast.Ident); pkg == nil || pkg.Name != "ui" {
+		return false
+	}
+	key, _ := w.expr(call.Args[1], sc)
+	init := "null"
+	if fn, ok := call.Args[2].(*ast.FuncLit); ok && len(fn.Body.List) == 1 {
+		if ret, ok := fn.Body.List[0].(*ast.ReturnStmt); ok && len(ret.Results) == 1 {
+			if v, ok := w.expr(ret.Results[0], sc); ok {
+				init = v
+			}
+		}
+	}
+	k, _ := strconv.Unquote(key)
+	sc.state.declareCell(name, k, init)
+	return true
+}
+
+// expr compiles a Go expression to JS over the state object. ok is false
+// when the expression uses something the compiler does not understand; the
+// caller then renders a placeholder instead of guessing.
+func (w *walker) expr(e ast.Expr, sc *scope) (js string, ok bool) {
+	if e == nil {
+		return "", false
+	}
+	if sc == nil {
+		sc = &scope{a: w.a}
+	}
+	if sc.state == nil {
+		sc.state = newCompState()
+	}
+	switch x := e.(type) {
+	case *ast.ParenExpr:
+		return w.expr(x.X, sc)
+	case *ast.BasicLit:
+		switch x.Kind {
+		case token.STRING:
+			s, err := strconv.Unquote(x.Value)
+			if err != nil {
+				return "", false
+			}
+			return strconv.Quote(s), true
+		case token.INT, token.FLOAT:
+			return x.Value, true
+		}
+	case *ast.Ident:
+		switch x.Name {
+		case "true", "false":
+			return x.Name, true
+		case "nil":
+			return "null", true
+		}
+		if c := sc.state.cellFor(x.Name); c != nil {
+			return c.name, true
+		}
+		if v, ok := evalExpr(e, sc, w); ok {
+			// A constant (enum, theme token) the static evaluator knows.
+			if _, err := strconv.ParseFloat(v, 64); err == nil {
+				return v, true
+			}
+			return strconv.Quote(v), true
+		}
+	case *ast.StarExpr:
+		// *saved reads the cell; *n for a pointer-to-number is the same.
+		if id, isID := x.X.(*ast.Ident); isID {
+			if c := sc.state.cellFor(id.Name); c != nil {
+				return c.name, true
+			}
+		}
+		inner, ok := w.expr(x.X, sc)
+		return inner, ok
+	case *ast.UnaryExpr:
+		if a, ok := w.expr(x.X, sc); ok {
+			switch x.Op {
+			case token.NOT:
+				return "!" + a, true
+			case token.SUB:
+				return "-" + a, true
+			}
+		}
+	case *ast.BinaryExpr:
+		a, aok := w.expr(x.X, sc)
+		b, bok := w.expr(x.Y, sc)
+		if aok && bok {
+			return "(" + a + " " + binOp(x.Op) + " " + b + ")", true
+		}
+	case *ast.CallExpr:
+		return w.callExpr(x, sc)
+	case *ast.SelectorExpr:
+		if v, ok := evalExpr(e, sc, w); ok {
+			if _, err := strconv.ParseFloat(v, 64); err == nil {
+				return v, true
+			}
+			return strconv.Quote(v), true
+		}
+	}
+	return "", false
+}
+
+func binOp(op token.Token) string {
+	switch op {
+	case token.ADD:
+		return "+"
+	case token.SUB:
+		return "-"
+	case token.MUL:
+		return "*"
+	case token.QUO:
+		return "/"
+	case token.EQL:
+		return "==="
+	case token.NEQ:
+		return "!=="
+	case token.LSS:
+		return "<"
+	case token.GTR:
+		return ">"
+	case token.LEQ:
+		return "<="
+	case token.GEQ:
+		return ">="
+	case token.LAND:
+		return "&&"
+	case token.LOR:
+		return "||"
+	}
+	return "/*?*/"
+}
+
+// callExpr compiles the calls view code writes inside state expressions:
+// len(x), fmt.Sprintf with compile-time formats, strconv.Itoa / Atoi and the
+// Theme().Space() helper. Anything else is not compiled.
+func (w *walker) callExpr(c *ast.CallExpr, sc *scope) (string, bool) {
+	if sel, ok := c.Fun.(*ast.SelectorExpr); ok {
+		switch sel.Sel.Name {
+		case "Sprintf":
+			return w.sprintf(c.Args, sc)
+		case "Itoa":
+			if len(c.Args) == 1 {
+				if a, ok := w.expr(c.Args[0], sc); ok {
+					return "String(" + a + ")", true
+				}
+			}
+		case "Atoi":
+			if len(c.Args) == 1 {
+				if a, ok := w.expr(c.Args[0], sc); ok {
+					return "parseInt(" + a + ",10)", true
+				}
+			}
+		}
+	} else if id, ok := c.Fun.(*ast.Ident); ok && id.Name == "len" && len(c.Args) == 1 {
+		if a, ok := w.expr(c.Args[0], sc); ok {
+			return "(" + a + ".length)", true
+		}
+	}
+	// A local function call whose value the static evaluator can resolve.
+	if v, ok := evalExpr(c, sc, w); ok {
+		if _, err := strconv.ParseFloat(v, 64); err == nil {
+			return v, true
+		}
+		return strconv.Quote(v), true
+	}
+	return "", false
+}
+
+// sprintf compiles fmt.Sprintf(format, args...) with a literal format:
+// %s/%v → string interpolation, %d → number.
+func (w *walker) sprintf(args []ast.Expr, sc *scope) (string, bool) {
+	if len(args) == 0 {
+		return "", false
+	}
+	format, ok := w.expr(args[0], sc)
+	if !ok || !strings.HasPrefix(format, `"`) {
+		return "", false
+	}
+	f, _ := strconv.Unquote(format)
+	var parts []string
+	ai := 1
+	lit := ""
+	for i := 0; i < len(f); i++ {
+		if f[i] != '%' || i+1 >= len(f) {
+			lit += string(f[i])
+			continue
+		}
+		verb := f[i+1]
+		i++
+		if verb == '%' {
+			lit += "%"
+			continue
+		}
+		if ai >= len(args) {
+			return "", false
+		}
+		a, ok := w.expr(args[ai], sc)
+		if !ok {
+			return "", false
+		}
+		ai++
+		// Built by concatenation, not a JS template literal: a backtick in
+		// this output would end the Go raw string that holds the runtime.
+		parts = append(parts, strconv.Quote(lit), "("+a+")")
+		lit = ""
+	}
+	parts = append(parts, strconv.Quote(lit))
+	return strings.Join(parts, "+"), true
+}
+
+// stmtsJS compiles a handler body (the func() inside ant.OnClick) to JS
+// statements. A body may mix statements the compiler understands (*n++,
+// *open = !*open) with ones it does not (ant.Notify, ant.Message with a
+// dynamic argument). The understood ones are compiled so the control still
+// moves the state the view reads; the page marks the handler as partially
+// dynamic so nobody believes the whole effect was reproduced.
+func (w *walker) stmtsJS(list []ast.Stmt, sc *scope) (js string, ok bool) {
+	js, ok, _ = w.stmtsJSPartial(list, sc)
+	return
+}
+
+// stmtsJSPartial is stmtsJS that also reports whether some statements were
+// left out (the handler is reproduced only in part).
+func (w *walker) stmtsJSPartial(list []ast.Stmt, sc *scope) (js string, ok bool, partial bool) {
+	var b strings.Builder
+	understood := 0
+	for _, st := range list {
+		s, ok := w.stmtJS(st, sc)
+		if !ok {
+			partial = true
+			continue
+		}
+		understood++
+		b.WriteString(s + ";")
+	}
+	return b.String(), understood > 0, partial && understood > 0
+}
+
+func (w *walker) stmtJS(st ast.Stmt, sc *scope) (string, bool) {
+	switch x := st.(type) {
+	case *ast.AssignStmt:
+		if len(x.Lhs) != 1 || len(x.Rhs) != 1 {
+			return "", false
+		}
+		lhs, ok := w.assignTarget(x.Lhs[0], sc)
+		if !ok {
+			return "", false
+		}
+		switch x.Tok {
+		case token.ASSIGN:
+			rhs, ok := w.expr(x.Rhs[0], sc)
+			if !ok {
+				return "", false
+			}
+			return lhs + " = " + rhs, true
+		case token.ADD_ASSIGN, token.SUB_ASSIGN:
+			op := "+"
+			if x.Tok == token.SUB_ASSIGN {
+				op = "-"
+			}
+			rhs, ok := w.expr(x.Rhs[0], sc)
+			if !ok {
+				// `*n++`-style: x += 1 is the common form and compiles above;
+				// a non-literal right side is not compiled.
+				return "", false
+			}
+			return lhs + " " + op + "= " + rhs, true
+		}
+	case *ast.ExprStmt:
+		// A side effect the page can show: ant.Message(c, "text") renders a
+		// toast; it is compiled as a runtime call, not a state change.
+		if call, ok := x.X.(*ast.CallExpr); ok {
+			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && strings.HasPrefix(sel.Sel.Name, "Message") {
+				if len(call.Args) >= 2 {
+					if t, ok := w.expr(call.Args[1], sc); ok {
+						return "M.toast(" + t + ")", true
+					}
+				}
+			}
+		}
+	case *ast.IncDecStmt:
+		lhs, ok := w.assignTarget(x.X, sc)
+		if !ok {
+			return "", false
+		}
+		if x.Tok == token.INC {
+			return lhs + "++", true
+		}
+		return lhs + "--", true
+	}
+	return "", false
+}
+
+// assignTarget compiles the left side of an assignment: a state cell read
+// through its pointer (*saved = true).
+func (w *walker) assignTarget(e ast.Expr, sc *scope) (string, bool) {
+	if star, ok := e.(*ast.StarExpr); ok {
+		if id, ok := star.X.(*ast.Ident); ok {
+			if c := sc.state.cellFor(id.Name); c != nil {
+				return c.name, true
+			}
+		}
+	}
+	return "", false
+}
+
+// bindTarget names the cell a text input is bound to: the argument is the
+// cell itself (a *string from ui.Local, passed as `v`), or its address.
+func (w *walker) bindTarget(e ast.Expr, sc *scope) (string, bool) {
+	switch x := e.(type) {
+	case *ast.Ident:
+		if c := sc.state.cellFor(x.Name); c != nil {
+			return c.name, true
+		}
+	case *ast.UnaryExpr:
+		if x.Op == token.AND {
+			return w.bindTarget(x.X, sc)
+		}
+	case *ast.StarExpr:
+		return w.bindTarget(x.X, sc)
+	case *ast.ParenExpr:
+		return w.bindTarget(x.X, sc)
+	}
+	return "", false
+}
+
+// rangeCount returns the iteration count of a `for range` whose range
+// expression is a literal or a counted int, as a JS expression. ok is false
+// for anything dynamic; the loop then renders one iteration as a sample.
+func (w *walker) rangeCount(x ast.Expr, sc *scope) (string, bool) {
+	switch r := x.(type) {
+	case *ast.BasicLit:
+		if r.Kind == token.INT {
+			return r.Value, true
+		}
+	case *ast.CallExpr:
+		// for i := range n / for range c.Theme()…
+		if v, ok := w.expr(r, sc); ok {
+			return v, true
+		}
+	case *ast.CompositeLit, *ast.Ident, *ast.SelectorExpr:
+		// slices/arrays: the element count is a property of the data, which
+		// the page does not have. One sample iteration is rendered instead.
+		return "1", false
+	}
+	return "1", false
+}
+
+// jsEscape makes a string safe inside a JS string literal in an HTML
+// attribute or script block.
+func jsEscape(s string) string {
+	return strings.NewReplacer("\\", "\\\\", "</", "<\\/").Replace(s)
+}
+
+var _ = fmt.Sprintf
