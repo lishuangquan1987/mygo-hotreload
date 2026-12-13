@@ -363,6 +363,7 @@ type viewEntry struct {
 	Name   string `json:"name"` // e.g. mygo-antdesign/samples/button.Basic
 	Pkg    string `json:"pkg"`  // package directory, absolute
 	File   string `json:"file"` // declaring file, absolute
+	Line   int    `json:"line"` // the `func` declaration line: an editor can jump straight to it
 	Kind   string `json:"kind"` // "func" | "method"
 	IsMain bool   `json:"isMain"`
 }
@@ -452,6 +453,7 @@ func runListViews(dirs []string) {
 						Name:   modPath + "/" + filepath.ToSlash(relTo(root, path)) + "." + fn.Name.Name,
 						Pkg:    path,
 						File:   files[findFileIndex(files, fset, af)],
+						Line:   fset.Position(fn.Pos()).Line,
 						Kind:   kind,
 						IsMain: isMain,
 					})

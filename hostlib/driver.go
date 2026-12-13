@@ -12,13 +12,16 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// newTester builds the headless tester for a mygo v1.x view (func()).
+// newTester builds the headless tester for a mygo v1.x view. Two shapes are
+// views: func() and the builder form func() ui.Element.
 func newTester(view any, w, h float32) (tester, error) {
-	v, ok := view.(func())
-	if !ok {
-		return nil, fmt.Errorf("hostlib: mygo v1.x views take no arguments, got %T", view)
+	switch v := view.(type) {
+	case func():
+		return &driver{tt: ui.NewTester(v, w, h)}, nil
+	case func() ui.Element:
+		return &driver{tt: ui.NewTester(func() { _ = v() }, w, h)}, nil
 	}
-	return &driver{tt: ui.NewTester(v, w, h)}, nil
+	return nil, fmt.Errorf("hostlib: mygo v1.x views take func() or func() ui.Element, got %T", view)
 }
 
 type driver struct {

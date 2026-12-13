@@ -154,7 +154,18 @@ func collectCrossViews(root, modPath, selfDir string) []crossView {
 				if arity > 1 {
 					continue
 				}
-				if usesCtx || (arity == 0 && fn.Type.Results != nil && len(fn.Type.Results.List) == 0 && buildsUI(fn)) {
+				// A view function either takes *ui.Context (renders and
+				// returns nothing) or is a builder: func(c *ui.Context)
+				// ui.Element — it RETURNS the element it built. Both shapes
+				// are switchable; what must be rejected is anything else
+				// (func() error is the app's start-up function, and calling
+				// it as a view would run the whole application).
+				takesCtx := usesCtx && arity == 1
+				if takesCtx {
+					funcs = append(funcs, fn.Name.Name)
+					continue
+				}
+				if arity == 0 && fn.Type.Results != nil && len(fn.Type.Results.List) == 0 && buildsUI(fn) {
 					funcs = append(funcs, fn.Name.Name)
 				}
 			}
