@@ -34,12 +34,15 @@ canvas{display:block;max-width:100%;max-height:100%;width:auto;height:auto;
 image-rendering:auto;-webkit-user-drag:none;user-select:none;touch-action:none}
 body.one canvas{max-width:none;max-height:none}
 /* A focused view is a component, not a window: frame it on the theme's page
-   colour with breathing room, and keep it readable even when the widget is
-   small (a lone button would otherwise be a 97×64 postage stamp). */
-body.focus .frame{background:#fff;border-radius:12px;padding:24px;
+   colour with generous, symmetric breathing room, and keep it readable even
+   when the widget is small. The host crops the raster tight (window =
+   content), so the card's padding is what centres the widget visually.
+   The canvas may scale up, but capped at 2× and pixel-snapped: a 73×40
+   button blown up 8× by CSS is a blur, not a preview. */
+body.focus .frame{background:#fff;border-radius:12px;padding:32px;
 box-shadow:0 18px 60px #000a,0 0 0 1px #2c2c34;min-width:340px;min-height:240px;
 display:grid;place-items:center}
-body.focus canvas{min-width:280px}
+body.focus canvas{image-rendering:pixelated;max-width:min(280px,280px)}
 footer{padding:6px 14px;border-top:1px solid #26262c;color:#7c7c86;display:flex;gap:16px;flex:none;background:#16161a}
 kbd{background:#23232a;border:1px solid #34343d;border-bottom-width:2px;border-radius:4px;padding:0 4px;font-size:11px}
 #hint{color:#5d5d66}

@@ -722,12 +722,18 @@ func (hp *host) switchView(v any) (time.Duration, string) {
 	return time.Since(t0), ""
 }
 
-// fitToContent resizes the window to the content's bounding box plus a small
-// margin. Two passes: the first resize can reflow the layout (wrapped rows,
-// percentage widths), so the box is measured again and refined once. The
-// lock must be held by the caller.
+// fitToContent resizes the window to the content's bounding box. Two passes:
+// the first resize can reflow the layout (wrapped rows, percentage widths),
+// so the box is measured again and refined once. The lock must be held by
+// the caller.
+//
+// The margin is deliberately tiny (4px, anti-aliasing bleed): mygo lays out
+// from the top-left corner, so a large margin would appear as dead space
+// ABOVE the content, not as centring — the centring is the page's job, which
+// frames the raster in a padded card (body.focus). Window = content, card
+// provides the air.
 func (hp *host) fitToContent() {
-	const margin = 32
+	const margin = 4
 	for pass := 0; pass < 2; pass++ {
 		img := hp.tt.Image()
 		b := img.Bounds()
