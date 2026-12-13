@@ -285,8 +285,8 @@ mygo-preview -list ./gallery            # 待实现
 | 里程碑 | 交付 | 验收 |
 |---|---|---|
 | M0（已具备） | 工具本身：两代 mygo、交互、会话文件、HTTP 接口 | `scripts/verify-*.sh`、`verify-browser.mjs` 全绿 |
-| M1 | VSCode 扩展：命令 + webview iframe + 编译错误徽标 | 在 Gallery 项目里保存 `app.go`，3–4 s 内面板更新；故意写错语法，面板显示错误且旧画面不消失 |
-| M2 | `-json` 事件流 + `-list` 视图清单 + 视图下拉 | 插件不再轮询日志；切换视图无需改配置 |
+| M1（**已完成**） | VSCode 扩展：命令 + webview 分栏 + 编译错误徽标 + 工具随包分发 | Gallery 项目里保存 `app.go`，秒级面板更新；写错语法红标且旧画面不消失 |
+| M2（**已完成**） | `-list` 视图清单 + 光标→视图切换（`-at`/`/api/view`）+ 导航记忆 | 插件打开 view 文件自动跟随；重建后回到原视图（`verify-nav.py`） |
 | M3 | 截图基线（`-shots` 接进插件）+ 多项目并行 | 一个工作区多个 mygo 项目各自独立端口 |
 | M4 | 远程/容器：`-addr 0.0.0.0:PORT` + token 校验（**需要新做鉴权**，当前无鉴权，仅限本机） | 远程开发场景可用 |
 
@@ -294,12 +294,42 @@ mygo-preview -list ./gallery            # 待实现
 
 ---
 
-## 11. 对工具改动时的兼容性承诺
+## 11. 扩展时代的接口增量（v0.3+）
+
+编辑器扩展（VSCode/Zed）在原有契约之上新增以下只增不改的接口：
+
+| 接口 | 方法 | 说明 |
+|---|---|---|
+| `/api/view` | POST | `{"name":"<key>"}` 切换到注册视图（进程内，毫秒级，fit-to-content）；`{"name":"__app__"}` 返回应用主视图并恢复应用尺寸 |
+| `/api/navlog` | GET/POST | GET 取导航日志；POST `{"labels":[…]}` 在新宿主上重放 |
+| `/api/stats` 新字段 | — | `view`（当前命名视图，""=整应用）、`appW/appH`（应用真实请求尺寸，聚焦模式下页面用它显示"应用默认"） |
+| `-at FILE -line N` | CLI | 编辑器键位直连：解析光标所在视图并切换，不编译 |
+| `-list` | CLI | 输出全部可预览视图 JSON（name/pkg/file/kind/isMain），插件做"文件→视图"映射 |
+| `Options.Views` | hostlib | 入口生成器注册的命名视图表（同模块全部包的函数视图 + 本包方法视图） |
+| `Options.NavFile` | hostlib | 导航记忆文件：`{"labels":[…],"view":"…"}`，消费一次（同 StateFile 语义） |
+
+### nav.json 的恢复顺序
+
+1. `view` 非空：精确恢复命名视图（编辑器光标语义）
+2. 否则 `labels` 非空：按序重放标签点击（应用自身导航语义）
+3. 都没有：冷启动主页（原有行为）
+
+### 二进制随扩展分发
+
+`vscode-ext/bin/mygo-preview-<GOOS>_<GOARCH>.exe` 由扩展激活时装到
+`%LOCALAPPDATA%/mygo-preview/bin/mygo-preview-<ext-version>.exe`。版本化
+文件名让旧预览在新工具安装时继续跑（Windows 文件锁），`.gitignore` 只排除
+vsix 产物，二进制本体进仓库（离线分发的前提）。
+
+---
+
+## 12. 对工具改动时的兼容性承诺
 
 给插件作者（也就是未来的我们）：
 
 - `session.json` 字段**只增不减**；`url` 永远可用。
-- `/api/stats` 的 `w/h/scale/frame/buildErr/reloads` 保持语义；新增字段允许。
+- `/api/stats` 的 `w/h/scale/frame/buildErr/reloads/view/appW/appH` 保持语义；新增字段允许。
 - `/api/input` 的 `kind` 只增不改。
-- `-addr :0`、`-open=false`、`-shots/-pages`、`-pkg/-view` 不做破坏性变更。
+- `/api/view` 的 `__app__` 保留名与注册键语义（裸函数名 / `Recv.Name` / `Dir.Func`）不变。
+- `-addr :0`、`-open=false`、`-shots/-pages`、`-pkg/-view`、`-list`、`-at/-line` 不做破坏性变更。
 - 破坏性改动请同时升 `session.json` 的 `protocol` 字段（**待加**），插件据此降级。
