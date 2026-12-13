@@ -164,6 +164,8 @@ type host struct {
 	viewName string         // the name of the currently served view, "" for View
 	appW     float32        // the width the app itself asked for, recorded at startup:
 	appH     float32        // returning to the app view restores it
+	maxW     float32        // the fitting ceiling: a focused view never grows past
+	maxH     float32        // the canvas the app originally asked for
 }
 
 // Serve blocks serving the preview UI until the process exits.
@@ -188,7 +190,7 @@ func Serve(o Options) error {
 	restoreState(o)
 	nav := popNavLog(o.NavFile)
 
-	hp := &host{w: o.Width, h: o.Height, scale: 1, opt: o, started: time.Now(), appW: o.Width, appH: o.Height}
+	hp := &host{w: o.Width, h: o.Height, scale: 1, opt: o, started: time.Now(), appW: o.Width, appH: o.Height, maxW: o.Width, maxH: o.Height}
 	hp.views = o.Views
 	t0 := time.Now()
 	tt, err := newTester(o.View, o.Width, o.Height)
@@ -722,63 +724,103 @@ func (hp *host) switchView(v any) (time.Duration, string) {
 	return time.Since(t0), ""
 }
 
-// fitToContent resizes the window to the content's bounding box. Two passes:
-// the first resize can reflow the layout (wrapped rows, percentage widths),
-// so the box is measured again and refined once. The lock must be held by
-// the caller.
-//
-// The margin is deliberately tiny (4px, anti-aliasing bleed): mygo lays out
-// from the top-left corner, so a large margin would appear as dead space
-// ABOVE the content, not as centring — the centring is the page's job, which
-// frames the raster in a padded card (body.focus). Window = content, card
-// provides the air.
+// fitToContent sizes the focused view's window to the content's bounding box
+// (+12px margin): the CARD then centres the small raster via CSS grid. The
+// margin is 12, not 4, because the content box under-measures slightly —
+// a disabled toggle's right edge sits within a few px of the page colour and
+// the pixel scan misses it, which used to clip the second widget of a row.
+// The window is resized repeatedly until the measurement stops moving
+// (bounded): a resize reflows the layout. The lock must be held by the
+// caller. No top-margin games: mygo lays out from the top-left corner, so
+// padding here would appear as dead space ABOVE the content — the centring
+// is the page's job (body.focus).
 func (hp *host) fitToContent() {
-	const margin = 4
-	for pass := 0; pass < 2; pass++ {
-		img := hp.tt.Image()
-		b := img.Bounds()
-		w, h := b.Dx(), b.Dy()
-		if w <= 0 || h <= 0 {
-			return
+	const margin = 12
+	const maxPasses = 6
+	prevW, prevH := float32(0), float32(0)
+	for pass := 0; pass < maxPasses; pass++ {
+		bw, bh := hp.contentBox()
+		newW, newH := bw+margin*2, bh+margin*2
+		if newW > hp.maxW {
+			newW = hp.maxW // never grow past the canvas the app asked for
 		}
-		minX, minY, maxX, maxY := w, h, -1, -1
-		bg := bgColorAt(img)
-		for y := 0; y < h; y++ {
-			row := img.Pix[y*img.Stride : y*img.Stride+w*4]
-			for x := 0; x < w; x++ {
-				if row[x*4] != bg[0] || row[x*4+1] != bg[1] || row[x*4+2] != bg[2] {
-					if x < minX {
-						minX = x
-					}
-					if x > maxX {
-						maxX = x
-					}
-					if y < minY {
-						minY = y
-					}
-					if y > maxY {
-						maxY = y
-					}
-				}
-			}
-		}
-		if maxX < 0 {
-			return // an empty view: keep the current size
-		}
-		newW := float32(maxX - minX + 1 + margin*2)
-		newH := float32(maxY - minY + 1 + margin*2)
-		if newW > float32(w) {
-			newW = float32(w) // never grow past the canvas the app asked for
-		}
-		if newH > float32(h) {
-			newH = float32(h)
+		if newH > hp.maxH {
+			newH = hp.maxH
 		}
 		if abs32(newW-hp.w) < 2 && abs32(newH-hp.h) < 2 {
 			return // converged
 		}
 		hp.tt.Resize(newW, newH)
 		hp.w, hp.h = newW, newH
+		// The box oscillating back to the previous size is also stable: stop
+		// instead of flip-flopping to the pass cap.
+		if abs32(newW-prevW) < 2 && abs32(newH-prevH) < 2 {
+			return
+		}
+		prevW, prevH = newW, newH
 	}
+}
+
+// contentBox measures where the content lives, in DIPs: the union of the
+// element tree's rects and the non-background pixel scan. Each witness is
+// unreliable alone — Find hands back clipped 0x0 copies for some elements
+// (their x/y is real, w/h is not), and the pixel scan misses low-contrast
+// widgets — so the bounds are seeded from element positions, extended by
+// positive rects, and unioned with the pixel scan. The lock must be held by
+// the caller.
+func (hp *host) contentBox() (float32, float32) {
+	minX, minY := float32(1e9), float32(1e9)
+	maxX, maxY := float32(-1e9), float32(-1e9)
+	for _, t := range hp.tt.Texts() {
+		r, ok := hp.tt.Find(t)
+		if !ok {
+			continue
+		}
+		// x/y is real even when the copy is clipped (w/h == 0); extend the
+		// bounds by w/h only when positive.
+		if r.X < minX {
+			minX = r.X
+		}
+		if r.Y < minY {
+			minY = r.Y
+		}
+		if r.W > 0 && r.X+r.W > maxX {
+			maxX = r.X + r.W
+		}
+		if r.H > 0 && r.Y+r.H > maxY {
+			maxY = r.Y + r.H
+		}
+	}
+	// Pixel scan: anything that differs from the top-left background.
+	img := hp.tt.Image()
+	b := img.Bounds()
+	if b.Dx() > 0 && b.Dy() > 0 {
+		w, h := b.Dx(), b.Dy()
+		bg := bgColorAt(img)
+		for y := 0; y < h; y++ {
+			row := img.Pix[y*img.Stride : y*img.Stride+w*4]
+			for x := 0; x < w; x++ {
+				if row[x*4] != bg[0] || row[x*4+1] != bg[1] || row[x*4+2] != bg[2] {
+					if float32(x) < minX {
+						minX = float32(x)
+					}
+					if float32(x) > maxX {
+						maxX = float32(x)
+					}
+					if float32(y) < minY {
+						minY = float32(y)
+					}
+					if float32(y) > maxY {
+						maxY = float32(y)
+					}
+				}
+			}
+		}
+	}
+	if maxX < 0 || minX > maxX || minY > maxY {
+		return 0, 0
+	}
+	return maxX - minX, maxY - minY
 }
 
 func abs32(v float32) float32 {
