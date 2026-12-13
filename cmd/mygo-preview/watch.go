@@ -1,0 +1,180 @@
+package main
+
+// Event-driven source watching for the preview tool.
+//
+// The predecessor polled every .go file's ModTime every 150ms. That misses a
+// whole class of edits: on NTFS an in-place overwrite of the same length can
+// leave LastWriteTime where it was (the metadata update is deferred), and a
+// same-length literal edit — the one case the in-place text patch exists for
+// — is exactly such an overwrite. fsnotify goes through ReadDirectoryChangesW /
+// inotify / FSEvents, which report the write itself, so it sees what the
+// clock-based poller cannot.
+//
+// The mtime poll stays as a fallback: a filesystem without change events
+// (some network shares, some containers) degrades to the old behaviour rather
+// than to "nothing ever reloads".
+
+import (
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/fsnotify/fsnotify"
+)
+
+// sourceWatcher reports .go changes under one project root.
+type sourceWatcher struct {
+	fsw   *fsnotify.Watcher
+	root  string
+	quiet time.Duration
+	// changed receives one value per debounced change burst; it has a buffer
+	// of one so a change that arrives while the supervisor is building is
+	// not lost, and not doubled either.
+	changed chan string
+	roots   map[string]bool
+	closed  chan struct{}
+}
+
+// newSourceWatcher watches root. The returned channel receives the name of
+// the first file of each change burst, after the burst goes quiet.
+func newSourceWatcher(root string, interval time.Duration) (*sourceWatcher, error) {
+	fsw, err := fsnotify.NewWatcher()
+	if err != nil {
+		return nil, err
+	}
+	w := &sourceWatcher{
+		fsw: fsw, root: root, quiet: interval,
+		changed: make(chan string, 1),
+		roots:   map[string]bool{},
+		closed:  make(chan struct{}),
+	}
+	w.addTree(root)
+	go w.loop()
+	return w, nil
+}
+
+func (w *sourceWatcher) Close() {
+	select {
+	case <-w.closed:
+	default:
+		close(w.closed)
+		w.fsw.Close()
+	}
+}
+
+// addTree registers every directory under root. Directories created later are
+// picked up from their Create event, so a brand-new package starts rebuilding.
+func (w *sourceWatcher) addTree(root string) {
+	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || !d.IsDir() {
+			return nil
+		}
+		if p != root && skipDirName(d.Name()) {
+			return filepath.SkipDir
+		}
+		if err := w.fsw.Add(p); err == nil {
+			w.roots[p] = true
+		}
+		return nil
+	})
+}
+
+// skipDirName mirrors watchFiles: the preview's own output, dependencies and
+// test data are not sources.
+func skipDirName(name string) bool {
+	switch name {
+	case "vendor", "node_modules", "testdata":
+		return true
+	}
+	return strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")
+}
+
+// noise filters the write-temp-rename dance every editor does, so one save
+// does not turn into three rebuilds.
+func noise(path string) bool {
+	base := filepath.Base(path)
+	if strings.HasPrefix(base, ".") || strings.HasPrefix(base, ".#") || base == "4913" {
+		return true // hidden temp files, emacs lockfiles, vim's write probe
+	}
+	for _, suf := range []string{"~", ".swp", ".swx", ".tmp", ".part", ".crswap", ".goutputstream"} {
+		if strings.HasSuffix(base, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+// loop is single-goroutine: the pending flag and debounce timer live on the
+// stack, so there is nothing to lock and no way for two saves to double-fire.
+func (w *sourceWatcher) loop() {
+	var (
+		pending string
+		timer   *time.Timer
+		timerC  <-chan time.Time
+	)
+	arm := func() {
+		if timer == nil {
+			timer = time.NewTimer(w.quiet)
+			timerC = timer.C
+			return
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(w.quiet)
+		timerC = timer.C
+	}
+	for {
+		select {
+		case ev, ok := <-w.fsw.Events:
+			if !ok {
+				return
+			}
+			if noise(ev.Name) {
+				continue
+			}
+			if ev.Op&fsnotify.Create != 0 {
+				if fi, err := os.Stat(ev.Name); err == nil && fi.IsDir() && !skipDirName(filepath.Base(ev.Name)) {
+					w.addTree(ev.Name)
+					continue
+				}
+			}
+			if ev.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename|fsnotify.Remove) == 0 {
+				continue
+			}
+			if !strings.HasSuffix(ev.Name, ".go") {
+				continue
+			}
+			if pending == "" {
+				pending = filepath.Base(ev.Name)
+			}
+			arm()
+
+		case <-timerC:
+			timerC = nil
+			if pending == "" {
+				continue
+			}
+			name := pending
+			pending = ""
+			select {
+			case w.changed <- name:
+			default: // a burst is already queued: this one joins it
+			}
+
+		case err, ok := <-w.fsw.Errors:
+			if !ok {
+				return
+			}
+			_ = err // a lost watch (deleted dir) is recovered by the next rebuild's addTree
+
+		case <-w.closed:
+			return
+		}
+	}
+}

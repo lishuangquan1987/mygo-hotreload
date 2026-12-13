@@ -31,7 +31,12 @@ const (
 	memImage      = 0x01000000
 	pageReadWrite = 0x04
 	// maxPatchOccurrences bounds how many copies of one literal are rewritten.
-	maxPatchOccurrences = 32
+	// It is a sanity limit against a runaway scan, not a semantic one: a
+	// component-library gallery embeds every sample's source with go:embed, so
+	// an ordinary button label such as "保存" or "删除" legitimately appears
+	// 50+ times. Rewriting all of them is the correct meaning of "this literal
+	// changed", and costs microseconds.
+	maxPatchOccurrences = 4096
 )
 
 type memoryBasicInformation struct {

@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"go/scanner"
 	"go/token"
+	"path/filepath"
 	"strconv"
+	"strings"
 )
 
 // stringLiterals collects a Go file's string literals, unquoted, in order.
@@ -31,45 +34,42 @@ func stringLiterals(src []byte) []string {
 // oneStringChange reports the single literal replaced between two versions of a
 // file, when the replacement has the same byte length (the only case that can
 // be written over the running image in place). Anything else needs a recompile.
+//
+// The comparison is positional: the literal sequences of both versions are
+// lined up and must differ at exactly one index. A multiset diff would miss
+// the most common design-time edit 鈥?a label that appears more than once in a
+// file (in a view and in its go:embed'd source, or in two samples) 鈥?because
+// changing one occurrence of "淇濆瓨" to "鍌ㄥ瓨" leaves the count of "淇濆瓨" merely
+// one lower rather than removing it. The image patcher rewrites every
+// occurrence of the old string anyway, so one positional change is enough.
 func oneStringChange(oldSrc, newSrc []byte) (old, fresh string, ok bool) {
 	if bytes.Equal(oldSrc, newSrc) {
 		return "", "", false
 	}
-	removed, added := literalDiff(stringLiterals(oldSrc), stringLiterals(newSrc))
-	if len(removed) != 1 || len(added) != 1 {
-		return "", "", false // a structural edit: compile it
-	}
-	if len(removed[0]) != len(added[0]) {
-		return "", "", false // lengths are baked into the machine code
-	}
-	if removed[0] == added[0] {
+	before, after := stringLiterals(oldSrc), stringLiterals(newSrc)
+	// A different literal count means a statement was added or removed: the
+	// code shape changed, so no in-place patch can express it.
+	if len(before) != len(after) {
 		return "", "", false
 	}
-	return removed[0], added[0], true
-}
-
-// literalDiff compares two literal multisets.
-func literalDiff(before, after []string) (removed, added []string) {
-	count := make(map[string]int, len(before))
-	for _, s := range before {
-		count[s]++
-	}
-	for _, s := range after {
-		count[s]--
-	}
-	for _, s := range before { // deterministic order: follow the source
-		if count[s] > 0 {
-			removed = append(removed, s)
-			count[s]--
+	old, fresh, changed := "", "", 0
+	for i := range before {
+		if before[i] == after[i] {
+			continue
 		}
-	}
-	for _, s := range after {
-		if count[s] < 0 {
-			added = append(added, s)
-			count[s]++
+		changed++
+		if changed > 1 {
+			return "", "", false // several literals moved: compile it
 		}
+		old, fresh = before[i], after[i]
 	}
-	return removed, added
+	if changed != 1 {
+		return "", "", false
+	}
+	if len(old) != len(fresh) {
+		return "", "", false // lengths are baked into the machine code
+	}
+	return old, fresh, true
 }
 
 // textOnlyChange looks for exactly one changed file whose only edit is a
@@ -94,4 +94,24 @@ func (g *gen) textOnlyChange() (old, fresh string, ok bool) {
 		return "", "", false
 	}
 	return oneStringChange(oldSrc, now)
+}
+
+// textOnlyChangeWhy explains, for verbose logs, why the last edit was not
+// patchable: how many files changed and which rule rejected the edit.
+func (g *gen) textOnlyChangeWhy() string {
+	if g.content == nil {
+		return "no source snapshot"
+	}
+	var changed []string
+	for path, before := range g.content {
+		now, err := readFileOrNil(path)
+		if err != nil || bytes.Equal(before, now) {
+			continue
+		}
+		changed = append(changed, filepath.Base(path))
+	}
+	if len(changed) != 1 {
+		return fmt.Sprintf("%d files changed (%s)", len(changed), strings.Join(changed, ", "))
+	}
+	return "the edit is not a single same-length literal"
 }

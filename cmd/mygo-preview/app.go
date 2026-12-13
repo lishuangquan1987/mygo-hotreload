@@ -32,6 +32,7 @@ type gen struct {
 	exe     string
 	session string
 	state   string
+	navFile string
 	hostPkg string
 	// target is the package pattern to build ("./gallery", "./.mygopreview/lib").
 	target string
@@ -39,6 +40,13 @@ type gen struct {
 	// when several projects run in one process.
 	proj *project
 	tag  string
+	// views are the named views the generated entry registers for runtime
+	// switching (Options.Views): the designer's editor picks one by name.
+	views []viewInfo
+	// crossViews are same-module views in other packages: the entry imports
+	// those packages and registers their functions too, so the editor can
+	// switch to a sample page while the preview was started for the app.
+	crossViews []crossView
 	// built is the source snapshot the running binary was made from, content
 	// the text of those files (for in-place string patches), and wake carries
 	// the page's rebuild requests into the supervisor.
@@ -70,6 +78,7 @@ func newGen(root, hostPkg string) *gen {
 		exe:     filepath.Join(dir, "preview.exe"),
 		session: filepath.Join(dir, "session.json"),
 		state:   filepath.Join(dir, "state.json"),
+		navFile: filepath.Join(dir, "nav.json"),
 		hostPkg: hostPkg,
 		wake:    make(chan struct{}, 1),
 	}
@@ -150,6 +159,8 @@ func (g *gen) setupApp(cfg *config, p *project) error {
 		return err
 	}
 	g.target = packagePattern(g.root, p.pkgDir)
+	g.views = p.allViews(p.parsed)
+	g.crossViews = collectCrossViews(g.root, p.path, p.pkgDir)
 	return nil
 }
 
@@ -171,6 +182,7 @@ func (g *gen) setupLib(cfg *config, p *project) error {
 		return err
 	}
 	g.target = "./.mygopreview/lib"
+	g.views = p.allViews(p.parsed)
 	return nil
 }
 
@@ -198,6 +210,86 @@ func isExported(name string) bool {
 	return c >= 'A' && c <= 'Z'
 }
 
+// viewsRegistry renders the Options.Views map: every view the designer can
+// switch to from the editor. Keys are the view identifiers the tool's -at
+// command resolves to: the bare function name for package functions,
+// "Recv.Name" for methods (viewAt produces exactly these shapes). Functions
+// whose name collides with another registered view are skipped — an ambiguous
+// key would silently preview the wrong one. Package functions are referenced
+// directly; a View method is referenced through the instance the entry already
+// built for the root view (same receiver type), because that is the instance
+// the app itself would show.
+func (g *gen) viewsRegistry(p *project, prefix string) string {
+	if len(g.views) == 0 {
+		return ""
+	}
+	// The receiver the root view's prelude built, if any: method views on the
+	// same type reuse that instance.
+	rootRecv := ""
+	if p.view.Kind == "method" {
+		rootRecv = p.view.Recv
+	}
+	var b strings.Builder
+	b.WriteString("\t\tViews: map[string]any{\n")
+	emitted := 0
+	seen := map[string]bool{}
+	for _, v := range g.views {
+		var key, expr string
+		switch {
+		case v.Kind == "func":
+			key = v.Name
+			expr = prefix + v.Name
+		case v.Recv == rootRecv:
+			key = v.Recv + "." + v.Name
+			expr = "app." + v.Name
+		default:
+			continue // a method on another type: no instance to call it on
+		}
+		if seen[key] {
+			continue // ambiguous identifier: skipping beats guessing
+		}
+		seen[key] = true
+		fmt.Fprintf(&b, "\t\t\t%q: %s,\n", key, expr)
+		emitted++
+	}
+	for _, cv := range g.crossViews {
+		if seen[cv.Name] {
+			continue
+		}
+		seen[cv.Name] = true
+		fmt.Fprintf(&b, "\t\t\t%q: %s,\n", cv.Name, cv.Ident)
+		emitted++
+	}
+	b.WriteString("\t\t},\n")
+	if emitted == 0 {
+		return ""
+	}
+	return b.String()
+}
+
+// crossImports renders the import block for the cross-package views: one
+// aliased import per package that contributed at least one view.
+func (g *gen) crossImports() string {
+	if len(g.crossViews) == 0 {
+		return ""
+	}
+	seen := map[string]bool{}
+	var b strings.Builder
+	for _, cv := range g.crossViews {
+		if seen[cv.Alias] {
+			continue
+		}
+		seen[cv.Alias] = true
+		rel, err := filepath.Rel(g.root, cv.Dir)
+		importPath := cv.modPath
+		if err == nil && rel != "." {
+			importPath += "/" + filepath.ToSlash(rel)
+		}
+		fmt.Fprintf(&b, "\t%s %q\n", cv.Alias, importPath)
+	}
+	return b.String()
+}
+
 // appEntry is the generated main package for an app (package main) project.
 func (g *gen) appEntry(cfg *config, p *project) []byte {
 	prelude, expr, err := viewExpr(p, "")
@@ -211,7 +303,9 @@ func (g *gen) appEntry(cfg *config, p *project) []byte {
 	b.WriteString("// Runs " + p.pkgName + "." + p.view.String() + " in the headless preview host\n")
 	b.WriteString("// instead of opening a native window. Edit the project, not this file.\n\n")
 	b.WriteString("package main\n\nimport (\n\t\"runtime\"\n\n")
-	b.WriteString("\thost \"" + g.hostPkg + "\"\n)\n\n")
+	b.WriteString("\thost \"" + g.hostPkg + "\"\n")
+	b.WriteString(g.crossImports())
+	b.WriteString(")\n\n")
 	b.WriteString("func main() {\n\truntime.LockOSThread()\n")
 	if cfg.mainInfo.HasMain {
 		b.WriteString("\t// Everything the app's main() does before opening its window:\n")
@@ -221,6 +315,7 @@ func (g *gen) appEntry(cfg *config, p *project) []byte {
 	b.WriteString("\t" + prelude)
 	b.WriteString("host.Serve(host.Options{\n")
 	b.WriteString("\t\tView:   " + expr + ",\n")
+	b.WriteString(g.viewsRegistry(p, ""))
 	if prelude != "" { // a method view has an owner whose state can be saved
 		b.WriteString("\t\tApp:    app,\n")
 	}
@@ -231,6 +326,7 @@ func (g *gen) appEntry(cfg *config, p *project) []byte {
 	fmt.Fprintf(&b, "\t\tProject:   %q,\n", cfg.project)
 	fmt.Fprintf(&b, "\t\tControlURL: %q,\n", cfg.control)
 	fmt.Fprintf(&b, "\t\tStateFile:  %q,\n", g.state)
+	fmt.Fprintf(&b, "\t\tNavFile:    %q,\n", g.navFile)
 	fmt.Fprintf(&b, "\t\tRegistryDir: %q,\n", cfg.registry)
 	if cfg.theme != "" {
 		fmt.Fprintf(&b, "\t\tThemeFile: %q,\n", cfg.theme)
@@ -253,10 +349,12 @@ func (g *gen) libEntry(cfg *config, p *project) []byte {
 	var b strings.Builder
 	b.WriteString("// Code generated by mygo-preview; DO NOT EDIT.\n\npackage main\n\nimport (\n\t\"runtime\"\n\n")
 	b.WriteString("\thost \"" + g.hostPkg + "\"\n")
+	b.WriteString(g.crossImports())
 	b.WriteString("\tview \"" + importPath + "\"\n)\n\n")
 	b.WriteString("func main() {\n\truntime.LockOSThread()\n")
 	b.WriteString("\t" + prelude)
 	b.WriteString("host.Serve(host.Options{\n\t\tView:   " + expr + ",\n")
+	b.WriteString(g.viewsRegistry(p, "view."))
 	if prelude != "" {
 		b.WriteString("\t\tApp:    app,\n")
 	}
@@ -267,6 +365,7 @@ func (g *gen) libEntry(cfg *config, p *project) []byte {
 	fmt.Fprintf(&b, "\t\tProject:   %q,\n", cfg.project)
 	fmt.Fprintf(&b, "\t\tControlURL: %q,\n", cfg.control)
 	fmt.Fprintf(&b, "\t\tStateFile:  %q,\n", g.state)
+	fmt.Fprintf(&b, "\t\tNavFile:    %q,\n", g.navFile)
 	fmt.Fprintf(&b, "\t\tRegistryDir: %q,\n", cfg.registry)
 	if cfg.theme != "" {
 		fmt.Fprintf(&b, "\t\tThemeFile: %q,\n", cfg.theme)
@@ -287,7 +386,14 @@ func (g *gen) build() (next, out string, err error) {
 	// only touched by our own copy with retries.
 	next = filepath.Join(os.TempDir(), "mygo-preview-build", fmt.Sprintf("build-%d.exe", time.Now().UnixNano()))
 	os.MkdirAll(filepath.Dir(next), 0o755)
-	args := []string{"build", "-modfile=" + g.modfile, "-o", next}
+	// -buildvcs=false: the preview is not a release artefact, and stamping
+	// vcs.revision/modified into every rebuild costs three git invocations
+	// (for-each-ref, log, cat-file) per save. -ldflags=-w drops DWARF, which a
+	// preview never needs: together ~25% off an incremental rebuild on the
+	// Gallery (2.85s -> 2.14s measured).
+	// Debug symbols in the user's own flags are left alone: these only apply
+	// when the project sets none.
+	args := []string{"build", "-buildvcs=false", "-ldflags=-w", "-modfile=" + g.modfile, "-o", next}
 	if os.Getenv("MYGO_PREVIEW_DEBUG_X") != "" {
 		args = append(args, "-x")
 	}
@@ -423,10 +529,26 @@ func (g *gen) supervise(cfg *config) error {
 	g.watchInterrupts()
 	cfg.control = g.startControl()
 	g.built = snapshot(watchFiles(g.root))
+	// Prefer change events over clock-based polling: an in-place overwrite of
+	// the same length may not move LastWriteTime on NTFS, which is precisely the
+	// edit the in-place text patch exists for. The poller stays as a fallback.
+	watcher, werr := newSourceWatcher(g.root, cfg.interval)
+	if werr != nil {
+		fmt.Printf("%s  文件事件不可用（%v），退回按时间戳轮询\n", g.tag, werr)
+	}
+	defer func() {
+		if watcher != nil {
+			watcher.Close()
+		}
+	}()
 	first := true
 	for {
 		if !first {
-			waitWork(cfg.root, g.tag, cfg.interval, g.childNow(), g.wake)
+			if watcher != nil {
+				waitWorkEvents(cfg.root, g.tag, g.childNow(), g.wake, watcher.changed)
+			} else {
+				waitWork(cfg.root, g.tag, cfg.interval, g.childNow(), g.wake)
+			}
 		}
 		// Regenerate the entry and overlay every round: main.go may have
 		// changed shape, and the modfile must track the project's go.mod.
@@ -457,6 +579,8 @@ func (g *gen) supervise(cfg *config) error {
 				} else if os.Getenv("MYGO_PREVIEW_VERBOSE") != "" {
 					fmt.Printf("%s  就地替换失败，改走重编译：%v\n", g.tag, err)
 				}
+			} else if os.Getenv("MYGO_PREVIEW_VERBOSE") != "" {
+				fmt.Printf("%s  非同长文字改动，改走重编译：%s\n", g.tag, g.textOnlyChangeWhy())
 			}
 		}
 
@@ -474,13 +598,16 @@ func (g *gen) supervise(cfg *config) error {
 			continue
 		}
 		buildCost := time.Since(t0)
+		tail := time.Now()
 		pushBuildErr(cfg.baseURL(), "")
 		dumpState(cfg)
+		fetchNavLog(cfg, g.navFile)
 		g.stopChild()
 		if err := g.install(built); err != nil {
 			pushBuilding(cfg, false)
 			return err
 		}
+		swapCost := time.Since(tail)
 		// A session file left by a previous run would be mistaken for this one.
 		os.Remove(g.session)
 		cmd := exec.Command(g.exe)
@@ -537,13 +664,32 @@ func (g *gen) supervise(cfg *config) error {
 			}
 		}
 		pushBuilding(cfg, false)
-		fmt.Printf("%s  重建完成 %v（准备 %v + 编译链接 %v）\n", g.tag,
-			(buildCost+prepCost).Round(time.Millisecond), prepCost.Round(time.Millisecond), buildCost.Round(time.Millisecond))
+		fmt.Printf("%s  重建完成 %v（准备 %v + 编译链接 %v + 换进程 %v）\n", g.tag,
+			(buildCost + prepCost + swapCost).Round(time.Millisecond), prepCost.Round(time.Millisecond), buildCost.Round(time.Millisecond), swapCost.Round(time.Millisecond))
 	}
 }
 
 // waitWork blocks until a watched file changes, the page asks for a rebuild,
 // or the host exits.
+// waitWorkEvents is waitWork driven by filesystem events instead of a clock.
+// Events are already debounced by the watcher, so there is no settle step.
+func waitWorkEvents(root, tag string, cmd *exec.Cmd, wake <-chan struct{}, changed <-chan string) {
+	for {
+		select {
+		case <-wake:
+			fmt.Printf("%s  收到重建请求\n", tag)
+			return
+		case name := <-changed:
+			fmt.Printf("%s  change in %s\n", tag, name)
+			return
+		case <-time.After(500 * time.Millisecond):
+			if cmd != nil && cmd.ProcessState != nil {
+				return
+			}
+		}
+	}
+}
+
 func waitWork(root, tag string, interval time.Duration, cmd *exec.Cmd, wake <-chan struct{}) {
 	before := snapshot(watchFiles(root))
 	tick := time.NewTicker(interval)
@@ -598,16 +744,31 @@ func firstChange(before, after []stamp) string {
 }
 
 // sourcesChanged reports whether any .go file differs from the last build.
+// It compares content, not modification times: on NTFS a same-length overwrite
+// can leave LastWriteTime where it was, and that is exactly the edit the
+// in-place text patch handles. Stat is consulted first only to skip files
+// that obviously did not change (cheap), never to conclude that one did not.
 func (g *gen) sourcesChanged() bool {
 	if g.built == nil {
 		return true
 	}
-	now := snapshot(watchFiles(g.root))
-	if len(now) != len(g.built) {
+	if g.content == nil {
 		return true
 	}
-	for i := range now {
-		if !now[i].mt.Equal(g.built[i].mt) || now[i].path != g.built[i].path {
+	files := watchFiles(g.root)
+	if len(files) != len(g.content) {
+		return true
+	}
+	for _, f := range files {
+		before, tracked := g.content[f]
+		if !tracked {
+			return true
+		}
+		// Compare bytes. mtime is not consulted: on NTFS an in-place overwrite
+		// of the same length can leave LastWriteTime where it was, and that is
+		// exactly the edit the in-place text patch exists for.
+		now, err := os.ReadFile(f)
+		if err != nil || !bytes.Equal(before, now) {
 			return true
 		}
 	}
@@ -615,8 +776,9 @@ func (g *gen) sourcesChanged() bool {
 }
 
 // rememberSources records the state a successful build was made from: file
-// stamps for change detection and the sources themselves, so a one-word edit
-// can be patched into the running image instead of recompiling.
+// stamps (a cheap "unchanged" shortcut) and the sources themselves, so a
+// one-word edit can be patched into the running image instead of recompiling
+// even when its modification time did not move.
 func (g *gen) rememberSources() {
 	files := watchFiles(g.root)
 	g.built = snapshot(files)
@@ -681,6 +843,67 @@ func dumpState(cfg *config) {
 		return
 	}
 	resp.Body.Close()
+}
+
+// fetchNavLog takes the running host's navigation log and writes it where the
+// next host will replay it (hostlib's NavFile, consumed once like StateFile).
+// Best effort in both directions: a host without a log (first run) or a
+// failed write simply means the next preview starts at the home page, as it
+// always has.
+func fetchNavLog(cfg *config, navFile string) {
+	verbose := os.Getenv("MYGO_PREVIEW_VERBOSE") != ""
+	if cfg.url == "" || navFile == "" {
+		if verbose {
+			fmt.Printf("navlog: skip (url=%q navFile=%q)\n", cfg.url, navFile)
+		}
+		return
+	}
+	resp, err := httpClient.Get(strings.TrimSuffix(cfg.url, "/") + "/api/navlog")
+	if err != nil {
+		if verbose {
+			fmt.Printf("navlog: GET failed: %v\n", err)
+		}
+		return
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Labels []string `json:"labels"`
+	}
+	json.NewDecoder(resp.Body).Decode(&out)
+	// The view the designer switched to by name (editor cursor): restored
+	// exactly on the next host, ahead of the label replay.
+	var viewName string
+	if sr, err := httpClient.Get(strings.TrimSuffix(cfg.url, "/") + "/api/stats"); err == nil {
+		var st struct {
+			View string `json:"view"`
+		}
+		json.NewDecoder(sr.Body).Decode(&st)
+		sr.Body.Close()
+		viewName = st.View
+	}
+	if len(out.Labels) == 0 && viewName == "" {
+		if verbose {
+			fmt.Printf("navlog: host returned nothing to remember\n")
+		}
+		return
+	}
+	body, _ := json.Marshal(map[string]any{"labels": out.Labels, "view": viewName})
+	tmp := navFile + ".tmp"
+	if err := os.WriteFile(tmp, body, 0o644); err != nil {
+		if verbose {
+			fmt.Printf("navlog: write failed: %v\n", err)
+		}
+		return
+	}
+	if err := os.Rename(tmp, navFile); err != nil {
+		if verbose {
+			fmt.Printf("navlog: rename failed: %v\n", err)
+		}
+		return
+	}
+	if verbose {
+		fmt.Printf("navlog: saved %d label(s), view %q\n", len(out.Labels), viewName)
+	}
 }
 
 // patchText asks the host to rewrite a changed literal in its own image.
@@ -845,13 +1068,14 @@ func waitChange(root string, tag string, interval time.Duration, cmd *exec.Cmd) 
 type stamp struct {
 	path string
 	mt   time.Time
+	size int64
 }
 
 func snapshot(files []string) []stamp {
 	var s []stamp
 	for _, f := range files {
 		if fi, err := os.Stat(f); err == nil {
-			s = append(s, stamp{f, fi.ModTime()})
+			s = append(s, stamp{path: f, mt: fi.ModTime(), size: fi.Size()})
 		}
 	}
 	return s

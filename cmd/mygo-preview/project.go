@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -22,6 +23,9 @@ type project struct {
 	view    viewInfo
 	// mainFile declares func main (package main only); empty when there is none.
 	mainFile string
+	// parsed are the package's parsed files, kept so callers can enumerate
+	// everything in it (allViews for the generated entry's view registry).
+	parsed []parsedFile
 }
 
 // viewInfo locates the root view of a package.
@@ -36,6 +40,146 @@ type viewInfo struct {
 	Ctor string
 	// UsesContext reports whether the view takes *ui.Context (mygo v0.x).
 	UsesContext bool
+}
+
+// allViews lists every view in the package the tool can reference from the
+// generated entry: exported package functions taking *ui.Context (mygo v0.x)
+// or nothing (v1.x), plus View methods whose receiver has a constructor. The
+// generated entry registers them under their package-qualified names, so
+// POST /api/view can switch between them while the designer edits.
+func (p *project) allViews(parsedFiles []parsedFile) []viewInfo {
+	var out []viewInfo
+	seen := map[string]bool{}
+	add := func(v viewInfo) {
+		key := v.Kind + "/" + v.Recv + "." + v.Name
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, v)
+	}
+	for _, pf := range parsedFiles {
+		for _, d := range pf.file.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok || fn.Name == nil || !fn.Name.IsExported() || fn.Body == nil {
+				continue
+			}
+			usesCtx, arity := viewParams(fn.Type.Params)
+			if arity > 1 {
+				continue
+			}
+			if fn.Recv != nil && len(fn.Recv.List) > 0 {
+				if fn.Name.Name == "View" && usesCtx {
+					recv := typeName(fn.Recv.List[0].Type)
+					ctor := p.view.Ctor
+					if ctor == "" && recv == p.view.Recv {
+						ctor = p.view.Ctor
+					}
+					add(viewInfo{Kind: "method", Name: fn.Name.Name, Recv: recv, Ctor: ctor, UsesContext: usesCtx})
+				}
+				continue
+			}
+			if usesCtx || arity == 0 {
+				// A no-arg function is only a view if it builds UI *and*
+				// returns nothing: NewApp() *App assembles an instance and is
+				// the app's constructor, not something to preview.
+				if arity == 0 && fn.Type.Results != nil && len(fn.Type.Results.List) > 0 {
+					continue
+				}
+				add(viewInfo{Kind: "func", Name: fn.Name.Name, UsesContext: usesCtx})
+			}
+		}
+	}
+	return out
+}
+
+// crossView is a view in another package of the same module: the generated
+// entry imports that package (aliased to its directory stem) and registers
+// the function so /api/view can switch to it. This is what makes "cursor in
+// samples/button.Basic" work while the preview was started for gallery.
+type crossView struct {
+	Alias   string // import alias inside the generated entry
+	Name    string // registered key: Alias.Func
+	Func    string // the view function's name inside that package
+	Dir     string // the package directory (for the import path)
+	Ident   string // qualified reference: Alias.Func
+	modPath string // the module path (import path base)
+}
+
+// collectCrossViews scans the module for other packages with view functions.
+// Only plain exported functions are collected: method views belong to their
+// app type, which the entry cannot construct for other packages. The self
+// package is skipped (allViews already covered it).
+func collectCrossViews(root, modPath, selfDir string) []crossView {
+	var out []crossView
+	seenPkg := map[string]bool{}
+	filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || !d.IsDir() {
+			return nil
+		}
+		if path != root {
+			name := d.Name()
+			if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+				return filepath.SkipDir
+			}
+			switch name {
+			case "vendor", "node_modules", "testdata", "bin", "dist":
+				return filepath.SkipDir
+			}
+		}
+		if filepath.Clean(path) == filepath.Clean(selfDir) || !importsMygoUI(path) {
+			return nil
+		}
+		files, err := packageFiles(path)
+		if err != nil || len(files) == 0 {
+			return nil
+		}
+		fset := token.NewFileSet()
+		var pkgName string
+		var funcs []string
+		for _, f := range files {
+			af, ferr := parser.ParseFile(fset, f, nil, parser.SkipObjectResolution)
+			if ferr != nil {
+				continue
+			}
+			if pkgName == "" {
+				pkgName = af.Name.Name
+			}
+			for _, decl := range af.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Name == nil || !fn.Name.IsExported() || fn.Body == nil || fn.Recv != nil {
+					continue
+				}
+				usesCtx, arity := viewParams(fn.Type.Params)
+				if arity > 1 {
+					continue
+				}
+				if usesCtx || (arity == 0 && fn.Type.Results != nil && len(fn.Type.Results.List) == 0 && buildsUI(fn)) {
+					funcs = append(funcs, fn.Name.Name)
+				}
+			}
+		}
+		if len(funcs) == 0 {
+			return nil
+		}
+		alias := filepath.Base(path)
+		if seenPkg[alias] {
+			return nil // two packages with the same directory stem: skip the twin
+		}
+		seenPkg[alias] = true
+		for _, fn := range funcs {
+			out = append(out, crossView{
+				Alias:   alias,
+				Name:    alias + "." + fn,
+				Func:    fn,
+				Dir:     path,
+				Ident:   alias + "." + fn,
+				modPath: modPath,
+			})
+		}
+		return nil
+	})
+	return out
 }
 
 // String renders the view for logs.
@@ -106,7 +250,9 @@ func analyze(dir, modPath string) (*project, error) {
 		if af.Name.Name != p.pkgName {
 			continue
 		}
-		parsedFiles = append(parsedFiles, parsedFile{file: af, name: f})
+		pf := parsedFile{file: af, name: f}
+		parsedFiles = append(parsedFiles, pf)
+		p.parsed = append(p.parsed, pf)
 		if af.Name.Name == "main" {
 			p.isMain = true
 			for _, d := range af.Decls {
@@ -146,6 +292,12 @@ func analyze(dir, modPath string) (*project, error) {
 				if usesCtx {
 					score += 5
 				}
+				// A method that returns anything is an action, not a view:
+				// (*T).Run() error is the app's start-up function, and calling
+				// it as a view would run the whole application.
+				if fn.Type.Results != nil && len(fn.Type.Results.List) > 0 {
+					score = 0
+				}
 				if score > 0 {
 					cands = append(cands, candidate{
 						v:     viewInfo{Kind: "method", Name: fn.Name.Name, Recv: recv, UsesContext: usesCtx},
@@ -162,6 +314,11 @@ func analyze(dir, modPath string) (*project, error) {
 				continue
 			}
 			if arity == 0 && buildsUI(fn) {
+				// Same rule for plain functions: Run() error opens the window
+				// and blocks on the app loop; it must never be the view.
+				if fn.Type.Results != nil && len(fn.Type.Results.List) > 0 {
+					continue
+				}
 				score := 5
 				if strings.HasSuffix(fn.Name.Name, "View") || fn.Name.Name == "App" {
 					score += 10
@@ -171,7 +328,7 @@ func analyze(dir, modPath string) (*project, error) {
 		}
 	}
 	if len(cands) == 0 {
-		return nil, fmt.Errorf("no view found in %s: expected func (r *T) View(c *ui.Context), func XxxView(c *ui.Context) or a no-arg ui.* builder", dir)
+		return nil, fmt.Errorf("%w in %s: %s", errNoView, dir, nearMissHint(parsedFiles, dir))
 	}
 	sort.SliceStable(cands, func(i, j int) bool { return cands[i].score > cands[j].score })
 	p.view = cands[0].v
@@ -179,6 +336,52 @@ func analyze(dir, modPath string) (*project, error) {
 		p.view.Ctor = findCtor(parsedFiles, p.view.Recv)
 	}
 	return p, nil
+}
+
+// errNoView marks the "no usable view" failure, so the caller can tell it
+// apart from a package that simply has nothing to preview.
+var errNoView = errors.New("no view found")
+
+// nearMissHint explains what the package does contain, when the usual view
+// shapes are absent: an app assembled inside Run() (whose view is a private
+// method on a type only Run builds) is a real shape mygo apps use, and the
+// fix differs from a plain "nothing here".
+func nearMissHint(parsedFiles []parsedFile, dir string) string {
+	var appRuns []string
+	var privateViews []string
+	for _, pf := range parsedFiles {
+		for _, d := range pf.file.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok || fn.Body == nil || fn.Name == nil {
+				continue
+			}
+			// func Run() error { ... mygo.App.WhenReady ... NewWindow }: the
+			// view is assembled inside; the tool cannot call Run as a view.
+			if fn.Recv == nil && fn.Name.IsExported() && fn.Type.Results != nil &&
+				len(fn.Type.Results.List) > 0 && buildsUI(fn) {
+				appRuns = append(appRuns, fn.Name.Name+"()")
+				continue
+			}
+			// (*T).view(c *ui.Context): a private method with the right
+			// signature — the view exists but the type is not reachable.
+			if fn.Recv != nil && len(fn.Recv.List) > 0 && fn.Name.Name == "view" {
+				if usesCtx, _ := viewParams(fn.Type.Params); usesCtx {
+					recv := typeName(fn.Recv.List[0].Type)
+					privateViews = append(privateViews, "("+recv+").view")
+				}
+			}
+		}
+	}
+	base := "expected func (r *T) View(c *ui.Context), func XxxView(c *ui.Context) or a no-arg ui.* builder"
+	if len(appRuns) > 0 {
+		hint := base
+		if len(privateViews) > 0 {
+			hint += fmt.Sprintf("；但发现 %s（在 %s 里组装），它的实例由 Run 构建，预览工具拿不到——这类项目请先用 mygo dev 验证真机行为",
+				strings.Join(privateViews, "、"), strings.Join(appRuns, "、"))
+		}
+		return hint
+	}
+	return base
 }
 
 // viewParams reports whether a view takes *ui.Context and its arity.
@@ -341,12 +544,19 @@ func findProject(root, modPath, pkg string) (*project, error) {
 		return nil
 	})
 	var mainBest, libBest *project
+	var bestErr error
 	for _, dir := range dirs {
 		if !importsMygoUI(dir) {
 			continue
 		}
 		p, err := analyze(dir, modPath)
 		if err != nil {
+			// Keep the most informative failure: "the view is assembled
+			// inside Run()" tells the user what to do, while "no Go files"
+			// from some helper package does not.
+			if errors.Is(err, errNoView) && bestErr == nil {
+				bestErr = err
+			}
 			continue
 		}
 		if p.isMain {
@@ -366,6 +576,9 @@ func findProject(root, modPath, pkg string) (*project, error) {
 	}
 	if libBest != nil {
 		return libBest, nil
+	}
+	if bestErr != nil {
+		return nil, bestErr
 	}
 	return nil, fmt.Errorf("no previewable package under %s", root)
 }
