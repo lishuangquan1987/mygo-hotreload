@@ -1,0 +1,20 @@
+[
+  {
+    "label": "mygo: preview project",
+    "command": [".bin\\mygo-preview.exe", "-open=false", "-addr", "127.0.0.1:5180", "$ZED_WORKTREE_ROOT"],
+    "use_new_terminal": false,
+    "allow_concurrent_runs": false,
+    "reveal": "always",
+    "show_summary": true
+  },
+  {
+    "label": "mygo: preview this view",
+    "command": [".bin\\mygo-preview.exe", "-at", "$ZED_FILE", "-line", "$ZED_ROW"],
+    "use_new_terminal": false,
+    "allow_concurrent_runs": true,
+    "reveal": "never",
+    "hide": "on_success",
+    "show_summary": false,
+    "show_command": false
+  }
+]

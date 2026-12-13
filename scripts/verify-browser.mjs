@@ -332,11 +332,17 @@ if (projects && projects.length > 1) {
 }
 
 ws.close();
-browser.kill();
-await rm(profile, { recursive: true, force: true }).catch(() => {});
+// Kill the whole tree: browser.kill() only reaches the launcher, and the
+// browser's children keep the debug port and the profile directory open,
+// which keeps this process alive after it has already printed its verdict.
+if (process.platform === 'win32') spawnSync('taskkill', ['/F', '/T', '/PID', String(browser.pid)], { stdio: 'ignore' });
+try { browser.kill(); } catch {}
+await sleep(300);
+try { await rm(profile, { recursive: true, force: true }); } catch {}
 
 if (failures) {
   console.error('\nFAILED: ' + failures + ' browser check(s)');
   process.exit(1);
 }
 console.log('\nOK: interactive in a real browser');
+process.exit(0); // nothing above may keep the process alive once the verdict is out

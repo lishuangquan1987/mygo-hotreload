@@ -22,3 +22,11 @@ golive
 # verification scratch space
 /.bin/
 /.tmp/
+
+# packaged extension artefacts (bin/ source is committed; vsix is built)
+/vscode-ext/*.vsix
+
+# stray tool binaries that appear next to test runs
+/preview.exe
+/main.exe
+/mygo-frame.exe
