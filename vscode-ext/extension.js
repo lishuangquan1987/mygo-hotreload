@@ -464,34 +464,20 @@ function showPanel(quiet) {
 // loopback HTTP started by the extension itself; the user's own VSCode CSP
 // settings still apply on top.
 //
-// The page itself reports liveness: it polls the host, and a dead host shows
-// an explicit overlay instead of a silent black frame.
+// No top-level liveness probe either: the webview document's own fetch to the
+// http origin is blocked by the webview source policy, so a probe reports
+// "down" while the framed page (same origin as the host) renders happily —
+// a false alarm covering a working preview. The framed page shows its own
+// connection state, and the status bar polls the host from the extension
+// process, which is where a real outage is visible.
 function html(url) {
   return `<!doctype html>
 <html><head><meta charset="utf-8">
 <style>
-html,body{margin:0;height:100%;background:#14161d;position:relative}
+html,body{margin:0;height:100%;background:#14161d}
 iframe{width:100%;height:100%;border:0;display:block}
-#down{display:none;position:absolute;inset:0;background:#1a0f12cc;color:#ff9a9a;
- font:14px ui-sans-serif,system-ui;place-items:center;text-align:center;z-index:2}
-#down.on{display:grid}
 </style></head>
-<body>
-<div id="down"><div>预览服务未响应<br><span style="color:#c97">检查工具是否还在运行（状态栏 / 输出面板）</span></div></div>
-<iframe src="${url}" allow="pointer-lock"></iframe>
-<script>
-var down = document.getElementById('down');
-// Probe the framed host directly: the iframe's own script may be running but
-// the host gone (crash/restart), and the frame would sit on a dead page.
-setInterval(function () {
-  fetch('${url}/api/stats', {cache: 'no-store'}).then(function (r) {
-    down.classList.remove('on');
-  }).catch(function () {
-    down.classList.add('on');
-  });
-}, 1500);
-</script>
-</body></html>`;
+<body><iframe src="${url}" allow="pointer-lock"></iframe></body></html>`;
 }
 
 // --- view under the cursor --------------------------------------------------
