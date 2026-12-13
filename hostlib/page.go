@@ -33,10 +33,18 @@ image-rendering:auto;-webkit-user-drag:none;user-select:none;touch-action:none}
 /* A focused view is a component, not a window: frame it on the theme's page
    colour with symmetric breathing room, at exactly 1:1 — never scaled, so
    the raster stays crisp. The host crops the window to the content, and the
-   card's padding is what centres the widget visually. */
+   card's padding is what centres the widget visually.
+   The bottom-right grip resizes the app window by dragging: the card follows
+   the window, so the designer can make the component's canvas any size —
+   the same gesture as a WPF/Avalonia design surface. */
 body.focus .frame{background:#fff;border-radius:12px;padding:32px;
 box-shadow:0 18px 60px #000a,0 0 0 1px #2c2c34;
 display:grid;place-items:center}
+body.focus .frame{padding-right:44px} /* room for the grip inside the card */
+#grip{position:absolute;right:6px;bottom:6px;width:18px;height:18px;cursor:nwse-resize;
+border-radius:4px;opacity:.35;
+background:repeating-linear-gradient(135deg,#999 0 2px,transparent 2px 5px)}
+#grip:hover{opacity:.8}
 footer{padding:6px 14px;border-top:1px solid #26262c;color:#7c7c86;display:flex;gap:16px;flex:none;background:#16161a}
 kbd{background:#23232a;border:1px solid #34343d;border-bottom-width:2px;border-radius:4px;padding:0 4px;font-size:11px}
 #hint{color:#5d5d66}
@@ -56,7 +64,7 @@ kbd{background:#23232a;border:1px solid #34343d;border-bottom-width:2px;border-r
   <span id="meta">连接中…</span>
 </header>
 <div id="errbar"></div>
-<main><div class="frame"><canvas id="view"></canvas></div></main>
+<main><div class="frame"><canvas id="view"></canvas><div id="grip" title="拖动调整画布大小"></div></div></main>
 <footer><span>点击 / 拖动 / 滚轮 / 键盘都作用于真实控件</span><span id="hint">按 <kbd>r</kbd> 重建视图</span><span id="px"></span></footer>
 <script>
 var cvs = document.getElementById('view');
@@ -270,9 +278,9 @@ document.getElementById('reload').onclick = doReload;
 
 sizeSel.onchange = function (e) {
   var v = e.target.value;
-  if (v === 'app') { send({kind: 'resize', w: appW || W, h: appH || H}); return; }
+  if (v === 'app') { send({kind: 'resize', w: appW || W, h: appH || H, cap: true}); return; }
   var p = v.split('x');
-  send({kind: 'resize', w: Number(p[0]), h: Number(p[1])});
+  send({kind: 'resize', w: Number(p[0]), h: Number(p[1]), cap: true});
 };
 // Returning to the whole application resets the size too, so the toolbar's
 // size select and the frame agree again.
@@ -286,6 +294,46 @@ themeBtn.onclick = function () {
   themeBtn.classList.toggle('on', dark);
   send({kind: 'dark', dark: dark});
 };
+
+// ---- resize grip -----------------------------------------------------------
+// Dragging the grip resizes the app window: the pointer delta becomes a
+// series of resize events (the same channel the device presets use), so the
+// host re-renders at the new size and the card follows the window. Only in
+// focus mode — the whole app is a real window, not a design surface.
+var grip = document.getElementById('grip');
+var dragging = false, dragW = 0, dragH = 0, lastX = 0, lastY = 0;
+function gripVisible() { return document.body.classList.contains('focus'); }
+grip.addEventListener('pointerdown', function (e) {
+  if (!gripVisible()) return;
+  dragging = true; dragW = W; dragH = H; lastX = e.clientX; lastY = e.clientY;
+  grip.setPointerCapture(e.pointerId);
+  e.preventDefault(); e.stopPropagation();
+});
+grip.addEventListener('pointermove', function (e) {
+  if (!dragging) return;
+  var dx = e.clientX - lastX, dy = e.clientY - lastY;
+  lastX = e.clientX; lastY = e.clientY;
+  dragW = Math.max(24, Math.min(1600, dragW + dx));
+  dragH = Math.max(24, Math.min(1600, dragH + dy));
+  // Resize directly, not through the queue: the queue coalesces moves and
+  // the card needs every intermediate size or the drag lags behind.
+  fetch('/api/input', {method: 'POST', headers: {'content-type': 'application/json'},
+    body: JSON.stringify({kind: 'resize', w: Math.round(dragW), h: Math.round(dragH)})});
+  e.preventDefault(); e.stopPropagation();
+});
+grip.addEventListener('pointerup', function (e) {
+  if (!dragging) return;
+  dragging = false;
+  grip.releasePointerCapture(e.pointerId);
+  syncStats();
+  e.preventDefault();
+});
+grip.addEventListener('dblclick', function () {
+  // Double-click returns to the content-fitted size.
+  if (!gripVisible()) return;
+  fetch('/api/view', {method: 'POST', headers: {'content-type': 'application/json'},
+    body: JSON.stringify({name: viewName})}).then(function () { return syncStats(); });
+});
 
 // ---- project switcher ------------------------------------------------------
 // Every running preview registers itself; this page lists the siblings so a

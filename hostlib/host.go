@@ -1026,6 +1026,10 @@ type input struct {
 	Dark bool     `json:"dark"`
 	W    float32  `json:"w"`
 	H    float32  `json:"h"`
+	// Cap marks a device-preset resize: while a focused view is up, the
+	// preset re-fits the view inside the new width. A drag-resize (Cap unset)
+	// is an explicit size and must stick.
+	Cap bool `json:"cap"`
 }
 
 func (hp *host) input(in input) map[string]any {
@@ -1055,10 +1059,11 @@ func (hp *host) input(in input) map[string]any {
 			hp.tt.Resize(in.W, in.H)
 			hp.w, hp.h = in.W, in.H
 			// A device preset (e.g. phone) while a focused view is up is the
-			// designer asking "what does this look like at this width" — so
-			// the resize acts as a width cap and the view re-fits inside it,
-			// instead of leaving the content overflowing the new viewport.
-			if hp.viewName != "" {
+			// designer asking "what does this look like at this width" — the
+			// preset re-fits the view inside the new width. A drag-resize is
+			// an explicit size: it must STICK (re-fitting would snap the
+			// window back and undo the drag), so the grip sets Cap=false.
+			if hp.viewName != "" && in.Cap {
 				hp.fitToContent()
 			}
 			hp.resetFrame()
