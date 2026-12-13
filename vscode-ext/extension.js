@@ -126,6 +126,14 @@ function log(line) {
     out = vscode.window.createOutputChannel('mygo preview');
   }
   out.appendLine(line);
+  // The Output channel is not discoverable from outside the window; a file
+  // log makes field diagnosis (why did follow stop?) possible without asking
+  // the user to copy screenshots. Capped by the append itself being rare.
+  try {
+    fs.appendFileSync(
+      path.join(process.env.TEMP ?? process.env.TMP ?? '.', 'mygo-preview-ext.log'),
+      `${new Date().toISOString()} ${line}\n`);
+  } catch { /* logging must never break the extension */ }
 }
 
 // The project that owns a file: multi-root workspaces must not assume
@@ -488,6 +496,7 @@ iframe{width:100%;height:100%;border:0;display:block}
 // silent=true (auto-follow) keeps failures quiet: a cursor parked in a
 // non-view function is normal, not an error worth a popup.
 let atRunning = false;
+let atRunningSince = 0;
 async function previewCursorView(silent) {
   const editor = vscode.window.activeTextEditor;
   if (!editor) return;
@@ -499,7 +508,10 @@ async function previewCursorView(silent) {
     await startPreview(editor.document.uri);
     if (!proc) return;
   }
-  if (atRunning) return;
+  // A stuck -at child (hung pipe, antivirus scan of the exe) must not wedge
+  // auto-follow forever: 10s is generous for a command that normally takes
+  // ~50ms, after that the guard clears and the next cursor move retries.
+  if (atRunning && Date.now() - atRunningSince < 10000) return;
   const file = editor.document.uri.fsPath;
   let tool;
   try {
@@ -510,12 +522,12 @@ async function previewCursorView(silent) {
   }
   const root = (projectOf(editor.document.uri) ?? projectOf())?.uri.fsPath ?? path.dirname(file);
   atRunning = true;
+  atRunningSince = Date.now();
   const child = spawn(tool, ['-at', file, '-line', String(editor.selection.active.line + 1)], { cwd: root });
   let text = '';
   child.stdout.on('data', (d) => { text += d; });
   child.stderr.on('data', (d) => { text += d; });
-  child.on('error', () => { atRunning = false; }); // ENOENT etc.: no exit follows
-  child.on('exit', (code) => {
+  const done = (code) => {
     atRunning = false;
     text = text.trim();
     log(`-at ${path.basename(file)} → ${text || `exit ${code}`}`);
@@ -526,10 +538,12 @@ async function previewCursorView(silent) {
     const viewName = text.replace('previewing ', '');
     statusItem.text = `$(eye) ${viewName}`;
     if (panel) {
-      panel.title = `mygo: ${viewName.split('/').pop()} (${Math.round(0)}ms)`.replace(' (0ms)', '');
+      panel.title = `mygo: ${viewName.split('/').pop()}`;
     }
     refreshPanelFrame();
-  });
+  };
+  child.on('error', () => done(-1)); // ENOENT etc.: no exit follows
+  child.on('exit', done);
 }
 
 // previewViewAt is the CodeLens entry point: the lens already knows the
