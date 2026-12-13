@@ -29,6 +29,13 @@ background:radial-gradient(circle at 50% 0%,#1a1a20,#0f0f12 70%)}
 .frame{position:relative;border-radius:9px;overflow:hidden;
 box-shadow:0 18px 60px #000a,0 0 0 1px #2c2c34;background:#000;line-height:0}
 canvas{display:block;
+/* Fit a canvas wider than the viewport: a narrow editor panel would
+   otherwise show only the middle slice of the frame (a centred grid item
+   overflows both sides, and the left overflow has no scrollbar to reach
+   back to — the preview reads as a blank card). pos() maps input through
+   getBoundingClientRect, so a CSS-scaled canvas stays click-accurate.
+   A canvas that fits stays untouched: focused views are still 1:1 crisp. */
+max-width:100%;height:auto;
 image-rendering:auto;-webkit-user-drag:none;user-select:none;touch-action:none}
 /* A focused view is a component, not a window: frame it on the theme's page
    colour with symmetric breathing room, at exactly 1:1 — never scaled, so

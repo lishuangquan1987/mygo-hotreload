@@ -677,6 +677,14 @@ func (hp *host) do(fn func()) time.Duration {
 
 // reload re-reads external data (OnReload) and rebuilds the view tree,
 // keeping package-level signals: the semi-hot-reload path, no recompile.
+//
+// A focused named view must survive the rebuild: the designer pressed "r" or
+// the reload button while previewing a sample view, and landing on the whole
+// app instead would look like the preview broke (the stats' view name and the
+// frame would even disagree). Re-render the same view function and re-fit the
+// window — the same treatment switchView gives it; the app view is the old
+// behaviour. A view that no longer exists in the registry falls back to the
+// whole app.
 func (hp *host) reload() (time.Duration, string) {
 	hp.mu.Lock()
 	defer hp.mu.Unlock()
@@ -685,12 +693,26 @@ func (hp *host) reload() (time.Duration, string) {
 		hp.opt.OnReload()
 	}
 	hp.tt.Close()
-	tt, err := newTester(hp.opt.View, hp.w, hp.h)
-	if err != nil {
-		return time.Since(t0), err.Error()
+	var v any
+	if hp.viewName != "" {
+		v = hp.views[hp.viewName]
 	}
-	tt.SetScale(hp.scale)
-	hp.tt = tt
+	if v != nil {
+		tt, err := newTester(v, hp.w, hp.h)
+		if err != nil {
+			return time.Since(t0), err.Error()
+		}
+		tt.SetScale(hp.scale)
+		hp.tt = tt
+		hp.fitToContent()
+	} else {
+		tt, err := newTester(hp.opt.View, hp.w, hp.h)
+		if err != nil {
+			return time.Since(t0), err.Error()
+		}
+		tt.SetScale(hp.scale)
+		hp.tt = tt
+	}
 	hp.resetFrame()
 	hp.lastReload = time.Since(t0)
 	hp.reloads++
