@@ -2,7 +2,7 @@
   "name": "mygo-preview",
   "displayName": "mygo Preview",
   "description": "Design-time preview for mygo native-UI projects: click into a view function and the preview switches to it in-process; saving hot-reloads.",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "publisher": "mygo",
   "license": "MIT",
   "engines": {
@@ -68,6 +68,11 @@
           "type": "boolean",
           "default": true,
           "description": "Automatically show the view you are editing: opening a view file (and cursor moves, debounced) switches the preview to that view, like the Flutter widget previewer. Turn off to only preview on alt+p or the CodeLens button."
+        },
+        "mygoPreview.autoStart": {
+          "type": "boolean",
+          "default": true,
+          "description": "Start the preview automatically when a mygo project opens, and restart it if it crashes. Turn off to start it manually (alt+shift-p)."
         }
       }
     }

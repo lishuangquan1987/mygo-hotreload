@@ -35,10 +35,14 @@ const EXT_ID = 'mygo.mygo-preview';
 const FUNC_RE = /^\s*func(?:\s+\([^)]*\)\s*)?\s*([A-Z]\w*)\s*\(/;
 const SETTLE_MS = 1200; // Windows keeps a killed binary locked for a moment
 
+const INITIAL_RESTART_DELAY = 1000;
+const MAX_RESTART_DELAY = 30000;
 let proc = undefined;
 let procRoot = undefined;    // the worktree the tool was started for
 let stoppingUntil = 0;       // timestamp: reject startPreview while stopping
 let starting = false;
+let userStopped = false;     // a deliberate stop mutes auto-start and auto-restart
+let restartDelay = INITIAL_RESTART_DELAY;
 let panel = undefined;
 let panelUrl = undefined;    // the URL the panel's iframe holds
 let statusItem = undefined;
@@ -194,6 +198,45 @@ function activate(context) {
   }
 
   startFollow();
+
+  // The Flutter-previewer contract, all of it: in a mygo project the preview
+  // is simply there when VSCode opens. No hotkey, no command — the designer
+  // never starts anything. Guarded so "started by the user" is never fought
+  // over: a deliberate stop disables auto-start for this session.
+  maybeAutoStart();
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeWorkspaceFolders(() => maybeAutoStart()),
+  );
+}
+
+// maybeAutoStart starts the preview when the workspace is a mygo project and
+// no preview is running for it. Detected by go.mod plus a mygo dependency —
+// the same signal importsMygoUI checks per file, but at the module level.
+function maybeAutoStart() {
+  if (!vscode.workspace.getConfiguration('mygoPreview').get('autoStart', true)) return;
+  if (proc && !proc.killed) return;
+  if (userStopped) return;
+  if (!isMygoWorkspace()) return;
+  // A few hundred ms in: let VSCode finish opening folders before spawning.
+  setTimeout(() => {
+    if (!userStopped && (!proc || proc.killed) && isMygoWorkspace()) {
+      startPreview();
+    }
+  }, 500);
+}
+
+// isMygoWorkspace reports whether the first mygo-looking folder exists: a
+// go.mod that requires mygo. Multi-root: the first matching folder wins (the
+// tool supports several projects in one process, but one preview per window
+// keeps the panel and status bar unambiguous).
+function isMygoWorkspace() {
+  for (const f of vscode.workspace.workspaceFolders ?? []) {
+    try {
+      const gomod = fs.readFileSync(path.join(f.uri.fsPath, 'go.mod'), 'utf8');
+      if (/mygo/i.test(gomod)) return f;
+    } catch { /* no go.mod here */ }
+  }
+  return undefined;
 }
 
 function deactivate() {
@@ -247,15 +290,36 @@ async function startPreview(uri) {
       procRoot = undefined;
       stopPolling();
       if (Date.now() < stoppingUntil) return; // a deliberate stop already updated the UI
-      // Crashed, not stopped: offer one-click restart instead of dead text.
-      statusItem.text = '$(alert) mygo: exited — click to restart';
+      if (userStopped) return;
+      // Crashed or killed from outside: bring it back on its own, with a
+      // backoff so a permanently broken setup (port stolen, binary corrupt)
+      // does not spin. The status bar shows the countdown instead of dying.
+      // scheduleRestart handles the case where a start is still settling (the
+      // tool died during waitSession): startPreview would bounce off its own
+      // re-entrancy flag if called immediately.
+      const delay = restartDelay;
+      restartDelay = Math.min(restartDelay * 2, MAX_RESTART_DELAY);
+      statusItem.text = `$(sync~spin) mygo: restarting in ${Math.round(delay / 1000)}s`;
       statusItem.command = 'mygoPreview.start';
+      setTimeout(() => {
+        if (userStopped || (proc && !proc.killed)) return;
+        restartDelay = INITIAL_RESTART_DELAY; // a healthy run resets the backoff
+        startPreview();
+      }, delay);
     });
     const url = await waitSession(30);
     if (!url) {
+      // Two cases: the tool died during the wait (the exit handler already
+      // scheduled a restart — saying "not ready" would just be noise the
+      // user cannot act on), or the tool is genuinely wedged (tell the user).
+      if (!proc) {
+        log('start abandoned: the tool exited while waiting for the host');
+        return;
+      }
       vscode.window.showErrorMessage('mygo preview: did not become ready in 30s (see the mygo preview output channel)');
       return;
     }
+    restartDelay = INITIAL_RESTART_DELAY; // healthy start: crash backoff resets
     startPolling();
     statusItem.command = 'mygoPreview.show';
     showPanel();
@@ -267,12 +331,16 @@ async function startPreview(uri) {
 function stopPreview() {
   stopFollow();
   stopPolling();
+  // A deliberate stop: auto-start stays off until the session ends, so the
+  // user's "stop" is respected instead of the tool resurrecting under them.
+  userStopped = true;
   stoppingUntil = Date.now() + SETTLE_MS;
   if (proc && !proc.killed) {
     proc.kill(); // the tool takes its host down with it (stdin watchdog)
   }
   proc = undefined;
   procRoot = undefined;
+  restartDelay = INITIAL_RESTART_DELAY; // and no crash-restart either
   statusItem.text = '$(debug-stop) mygo: stopped';
   statusItem.command = 'mygoPreview.show';
 }
@@ -280,6 +348,9 @@ function stopPreview() {
 async function waitSession(seconds, uri) {
   const deadline = Date.now() + seconds * 1000;
   while (Date.now() < deadline) {
+    // The tool dying during the wait must not leave the caller hanging for
+    // the full timeout: the exit handler owns the restart decision.
+    if (!proc) return undefined;
     const url = readSessionUrl(uri) ?? baseUrl();
     try {
       await fetch(url + '/api/stats', { signal: AbortSignal.timeout(1500) });
