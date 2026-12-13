@@ -2,7 +2,7 @@
   "name": "mygo-preview",
   "displayName": "mygo Preview",
   "description": "Design-time preview for mygo native-UI projects: click into a view function and the preview switches to it in-process; saving hot-reloads.",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "publisher": "mygo",
   "license": "MIT",
   "engines": {

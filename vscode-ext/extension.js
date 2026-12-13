@@ -312,14 +312,18 @@ function showPanel() {
 }
 
 // The preview page is served by the tool itself (canvas + input plumbing);
-// the webview just frames it. CSP allows only the local preview origin.
+// the webview frames it. The CSP must allow the local preview origin as a
+// frame AND let that frame run its own scripts: a script-src 'none' here is
+// inherited as a sandbox default by some webview builds and would leave the
+// framed page's canvas poller dead — a black panel with a live host behind
+// it (frame=0 forever). The frame is plain loopback HTTP, no mixed content.
 function html(url) {
   return `<!doctype html>
 <html><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src ${url}; style-src 'unsafe-inline'; script-src 'none';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src ${url} http://127.0.0.1:*; style-src 'unsafe-inline'; img-src ${url} data:;">
 <style>html,body{margin:0;height:100%;background:#14161d}
 iframe{width:100%;height:100%;border:0;display:block}</style>
-</head><body><iframe src="${url}"></iframe></body></html>`;
+</head><body><iframe src="${url}" allow="pointer-lock"></iframe></body></html>`;
 }
 
 // --- view under the cursor --------------------------------------------------
