@@ -24,25 +24,19 @@ button.on{background:#2f6bff;border-color:#2f6bff;color:#fff}
 #state.ready{color:#4c9a5a}
 #errbar{display:none;background:#3a1418;color:#ff8a8a;border-bottom:1px solid #5d2a2a;padding:7px 14px;font:12px ui-monospace,monospace;white-space:pre-wrap;max-height:110px;overflow:auto;flex:none}
 #errbar.on{display:block}
-main{flex:1;display:grid;place-items:center;overflow:hidden;padding:16px;min-height:0;
+main{flex:1;display:grid;place-items:center;overflow:auto;padding:16px;min-height:0;
 background:radial-gradient(circle at 50% 0%,#1a1a20,#0f0f12 70%)}
-body.one main{overflow:auto;place-items:start center}
-.frame{position:relative;max-width:100%;max-height:100%;border-radius:9px;overflow:hidden;
+.frame{position:relative;border-radius:9px;overflow:hidden;
 box-shadow:0 18px 60px #000a,0 0 0 1px #2c2c34;background:#000;line-height:0}
-body.one .frame{max-width:none;max-height:none}
-canvas{display:block;max-width:100%;max-height:100%;width:auto;height:auto;
+canvas{display:block;
 image-rendering:auto;-webkit-user-drag:none;user-select:none;touch-action:none}
-body.one canvas{max-width:none;max-height:none}
 /* A focused view is a component, not a window: frame it on the theme's page
-   colour with generous, symmetric breathing room, and keep it readable even
-   when the widget is small. The host crops the raster tight (window =
-   content), so the card's padding is what centres the widget visually.
-   The canvas may scale up, but capped at 2× and pixel-snapped: a 73×40
-   button blown up 8× by CSS is a blur, not a preview. */
+   colour with symmetric breathing room, at exactly 1:1 — never scaled, so
+   the raster stays crisp. The host crops the window to the content, and the
+   card's padding is what centres the widget visually. */
 body.focus .frame{background:#fff;border-radius:12px;padding:32px;
-box-shadow:0 18px 60px #000a,0 0 0 1px #2c2c34;min-width:340px;min-height:240px;
+box-shadow:0 18px 60px #000a,0 0 0 1px #2c2c34;
 display:grid;place-items:center}
-body.focus canvas{image-rendering:pixelated;max-width:min(280px,280px)}
 footer{padding:6px 14px;border-top:1px solid #26262c;color:#7c7c86;display:flex;gap:16px;flex:none;background:#16161a}
 kbd{background:#23232a;border:1px solid #34343d;border-bottom-width:2px;border-radius:4px;padding:0 4px;font-size:11px}
 #hint{color:#5d5d66}
@@ -51,17 +45,12 @@ kbd{background:#23232a;border:1px solid #34343d;border-bottom-width:2px;border-r
   <div class="brand">` + title + ` <span>· mygo 原生 UI，无窗口预览</span></div>
   <select id="proj" title="切换到另一个正在预览的项目" hidden></select>
   <div class="spacer"></div>
-  <select id="size" title="窗口尺寸">
-    <option value="app">应用默认</option>
-    <option value="1280x800">桌面 1280×800</option>
-    <option value="1024x720">窄桌面 1024×720</option>
-    <option value="820x1180">平板 820×1180</option>
+  <select id="size" title="设备预设">
+    <option value="app">桌面 1280×800</option>
     <option value="390x844">手机 390×844</option>
   </select>
   <button id="appview" title="预览整个应用程序（应用自己的主视图与尺寸）" hidden>整应用</button>
-  <button id="fit" class="on" title="自适应窗口 / 1:1 实际像素">自适应</button>
   <button id="theme" title="切换明暗">暗色</button>
-  <button id="scale" title="渲染倍率（更清晰但更慢）">1×</button>
   <button id="reload" title="重新编译并重建界面（r）">重建</button>
   <span id="state"></span>
   <span id="meta">连接中…</span>
@@ -76,9 +65,7 @@ var meta = document.getElementById('meta');
 var stateEl = document.getElementById('state');
 var errbar = document.getElementById('errbar');
 var pxinfo = document.getElementById('px');
-var fitBtn = document.getElementById('fit');
 var themeBtn = document.getElementById('theme');
-var scaleBtn = document.getElementById('scale');
 var sizeSel = document.getElementById('size');
 var projSel = document.getElementById('proj');
 var appBtn = document.getElementById('appview');
@@ -87,7 +74,7 @@ var W = 0, H = 0;          // app window size in DIPs, from the host
 var appW = 0, appH = 0;    // the size the app asked for (the "application default")
 var viewName = '';         // the named view being previewed ("" = the whole app)
 var frameId = 0;           // last frame we hold
-var dark = false, scale = 1, fit = true, textInput = false;
+var dark = false, textInput = false;
 var inFlight = false, again = false, lastChange = 0, idleMs = 40;
 
 // ---- input queue -----------------------------------------------------------
@@ -160,16 +147,14 @@ async function tick() {
 function syncStats() {
   return fetch('/api/stats', {cache: 'no-store'}).then(function (r) { return r.json(); }).then(function (s) {
     var resized = (W !== s.w || H !== s.h);
-    W = s.w; H = s.h; scale = s.scale || 1;
+    W = s.w; H = s.h;
     // The app's own size comes from the host: the preview may be fitted to a
     // focused view, so the page cannot infer it from the current w/h.
     if (s.appW) { appW = s.appW; appH = s.appH; }
     if (resized) {
-      pxinfo.textContent = Math.round(W * scale) + '×' + Math.round(H * scale) + ' px';
+      pxinfo.textContent = Math.round(W) + '×' + Math.round(H) + ' px';
     }
-    sizeSel.options[0].text = '应用默认 ' + Math.round(appW) + '×' + Math.round(appH);
-    scaleBtn.textContent = (scale >= 2 ? '2×' : '1×');
-    scaleBtn.classList.toggle('on', scale >= 2);
+    sizeSel.options[0].text = '桌面 ' + Math.round(appW) + '×' + Math.round(appH);
     if (s.buildErr) { errbar.textContent = '编译失败（继续提供上一个可用版本）\n' + s.buildErr; errbar.classList.add('on'); }
     else errbar.classList.remove('on');
     if (s.building) { stateEl.textContent = '编译中…'; stateEl.classList.remove('ready'); }
@@ -300,18 +285,6 @@ themeBtn.onclick = function () {
   themeBtn.textContent = dark ? '亮色' : '暗色';
   themeBtn.classList.toggle('on', dark);
   send({kind: 'dark', dark: dark});
-};
-scaleBtn.onclick = function () {
-  scale = scale >= 2 ? 1 : 2;
-  scaleBtn.textContent = scale >= 2 ? '2×' : '1×';
-  scaleBtn.classList.toggle('on', scale >= 2);
-  send({kind: 'scale', dx: scale});
-};
-fitBtn.onclick = function () {
-  fit = !fit;
-  document.body.classList.toggle('one', !fit);
-  fitBtn.textContent = fit ? '自适应' : '1:1';
-  fitBtn.classList.toggle('on', fit);
 };
 
 // ---- project switcher ------------------------------------------------------

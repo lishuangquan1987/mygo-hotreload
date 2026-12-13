@@ -1009,6 +1009,13 @@ func (hp *host) input(in input) map[string]any {
 		d = hp.do(func() {
 			hp.tt.Resize(in.W, in.H)
 			hp.w, hp.h = in.W, in.H
+			// A device preset (e.g. phone) while a focused view is up is the
+			// designer asking "what does this look like at this width" — so
+			// the resize acts as a width cap and the view re-fits inside it,
+			// instead of leaving the content overflowing the new viewport.
+			if hp.viewName != "" {
+				hp.fitToContent()
+			}
 			hp.resetFrame()
 		})
 	case "scale":
