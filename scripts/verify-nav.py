@@ -51,8 +51,8 @@ def main():
         assert nav["labels"], "host did not record the click"
         # 2. edit (length-changing): forces a recompile
         orig = DEMO.read_bytes()
-        a = 'ant.Button(c, "保存", ant.Primary()'.encode()
-        b = 'ant.Button(c, "保存了", ant.Primary()'.encode()
+        a = 'ant.Button("保存", ant.Primary()'.encode()
+        b = 'ant.Button("保存了", ant.Primary()'.encode()
         assert a in orig, "pattern not found in demo.go"
         DEMO.write_bytes(orig.replace(a, b))
         assert b in DEMO.read_bytes(), "edit did not land on disk"

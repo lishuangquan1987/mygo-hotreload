@@ -19,7 +19,7 @@ func compileView(t *testing.T, src string) (*Node, *compState) {
 	}
 	fd := f.Decls[0].(*ast.FuncDecl)
 	w := &walker{a: &analyzer{}, fset: fset, visiting: map[string]bool{}}
-	sc := &scope{vars: map[string]*Node{}, a: w.a, state: newCompState()}
+	sc := &scope{vars: map[string]*Node{}, a: w.a, state: newCompState(), ctxVar: "c"}
 	root := &Node{Kind: "page", Comp: "page"}
 	w.stmts(fd.Body.List, root, sc)
 	root.Live = sc.state

@@ -52,14 +52,18 @@ type scope struct {
 	a      *analyzer
 	pkg    *packages.Package
 	state  *compState // the page's declared state cells and handlers
+	// ctxVar is the name of the enclosing v0 view's *ui.Context parameter
+	// ("c" in the gallery): a bare identifier of that name at a component
+	// call's head is the context argument, not a label.
+	ctxVar string
 }
 
 func (s *scope) child() *scope {
-	return &scope{parent: s, vars: map[string]*Node{}, a: s.a, pkg: s.pkg, state: s.state}
+	return &scope{parent: s, vars: map[string]*Node{}, a: s.a, pkg: s.pkg, state: s.state, ctxVar: s.ctxVar}
 }
 
 func (s *scope) varScope() *scope {
-	return &scope{parent: s, vars: map[string]*Node{}, a: s.a, pkg: s.pkg, state: s.state}
+	return &scope{parent: s, vars: map[string]*Node{}, a: s.a, pkg: s.pkg, state: s.state, ctxVar: s.ctxVar}
 }
 
 func (s *scope) get(name string) (*Node, bool) {
@@ -84,10 +88,24 @@ func (a *analyzer) newWalker() *walker {
 // walkFunc renders one view function's body into nodes.
 func (w *walker) walkFunc(v *viewFunc) *Node {
 	root := &Node{Kind: "page", Comp: "page", Tag: v.name}
-	sc := &scope{vars: map[string]*Node{}, a: w.a, pkg: v.pkg, state: newCompState()}
+	sc := &scope{vars: map[string]*Node{}, a: w.a, pkg: v.pkg, ctxVar: paramNames(v.decl), state: newCompState()}
+	// Constructor-wired struct signals (a.page = ui.NewSignal(0)) are the
+	// page's state before any view code runs: seed them so reads compile.
+	for key, init := range w.a.signals {
+		sc.state.declareCell(key, key, init)
+	}
 	w.stmts(v.decl.Body.List, root, sc)
 	root.Live = sc.state
 	return root
+}
+
+// paramNames returns the view's first parameter name ("c" for a v0 view,
+// "" for a v1 view that takes nothing).
+func paramNames(fd *ast.FuncDecl) string {
+	if fd.Type.Params != nil && len(fd.Type.Params.List) > 0 && len(fd.Type.Params.List[0].Names) > 0 {
+		return fd.Type.Params.List[0].Names[0].Name
+	}
+	return ""
 }
 
 func (w *walker) stmts(stmts []ast.Stmt, parent *Node, sc *scope) {
@@ -101,9 +119,16 @@ func (w *walker) stmt(s ast.Stmt, parent *Node, sc *scope) {
 	case *ast.AssignStmt:
 		// saved := ui.Local(row, "key", func() bool { return false })
 		// declares a state cell the rest of the view reads through *saved.
+		// saved := ui.NewSignal(false) is the v1 form: a Signal reads as a
+		// value and writes through .Set/.Update.
 		if len(st.Lhs) == 1 && len(st.Rhs) == 1 {
-			if id, ok := st.Lhs[0].(*ast.Ident); ok && w.declareLocal(id.Name, st.Rhs[0], sc) {
-				return
+			if id, ok := st.Lhs[0].(*ast.Ident); ok {
+				if w.declareLocal(id.Name, st.Rhs[0], sc) {
+					return
+				}
+				if w.declareSignal(id.Name, st.Rhs[0], sc) {
+					return
+				}
 			}
 		}
 		for i, rhs := range st.Rhs {
@@ -133,6 +158,12 @@ func (w *walker) stmt(s ast.Stmt, parent *Node, sc *scope) {
 			}
 		}
 	case *ast.ExprStmt:
+		// ui.Show(sig, func() { … }) — the v1 conditional: the block shows
+		// while the signal is truthy, the counterpart of v0's `if *saved`.
+		if call, ok := st.X.(*ast.CallExpr); ok && w.isUIShow(call, sc) {
+			w.emitShow(call, parent, sc)
+			return
+		}
 		if call, ok := st.X.(*ast.CallExpr); ok {
 			n, kids := w.chain(call, sc)
 			if n == nil {
@@ -391,8 +422,37 @@ func (w *walker) exprText(e ast.Expr) string {
 }
 
 func (w *walker) walkDeclBody(v *viewFunc, parent *Node) {
-	sc := &scope{vars: map[string]*Node{}, a: w.a, pkg: v.pkg}
+	sc := &scope{vars: map[string]*Node{}, a: w.a, pkg: v.pkg, ctxVar: paramNames(v.decl), state: newCompState()}
 	w.stmts(v.decl.Body.List, parent, sc)
+}
+
+// isUIShow reports whether the call is ui.Show(sig, body) — the v1 conditional
+// block wired to a signal.
+func (w *walker) isUIShow(call *ast.CallExpr, sc *scope) bool {
+	pkgName, fnName, native, _ := w.resolveCall(call, sc)
+	_ = sc
+	return native && pkgName == "ui" && fnName == "Show"
+}
+
+// emitShow renders ui.Show(sig, func() { … }) as a live conditional whose
+// guard is the signal's cell read.
+func (w *walker) emitShow(call *ast.CallExpr, parent *Node, sc *scope) {
+	n := &Node{Kind: "cond", Label: w.exprText(call.Args[0])}
+	if len(call.Args) >= 1 {
+		if js, ok := w.expr(call.Args[0], sc); ok {
+			n.Cond = js
+			n.Dyn = true
+		}
+	}
+	then := &Node{Kind: "case", Label: "then"}
+	if len(call.Args) >= 2 {
+		if fn, ok := call.Args[1].(*ast.FuncLit); ok {
+			w.walkBlock(fn.Body, then, sc)
+		}
+	}
+	n.Children = append(n.Children, then)
+	parent.Children = append(parent.Children, n)
+	w.a.st.Cond++
 }
 
 // applyArgs interprets a factory's positional arguments.
@@ -414,6 +474,12 @@ func (w *walker) applyMethods(n *Node, methods []methodCall, sc *scope) {
 				}
 			}
 			continue
+		case "Style":
+			// v1 builder: .Style(s.Of(s.Width(190), s.Height(s.Fill), …)) —
+			// every s.* call inside is a style; unwrap the s.Of(...) layers
+			// and run each through the same style table the v0 methods use.
+			w.applyStyleGroup(m.args, n, sc)
+			continue
 		}
 		w.a.st.StyleCalls++
 		if css, ok := styleCSS(m.sel, m.args, sc, w); ok {
@@ -424,6 +490,48 @@ func (w *walker) applyMethods(n *Node, methods []methodCall, sc *scope) {
 		} else {
 			w.a.st.StyleIgnore++ // behavior/accessibility: no visual effect
 		}
+	}
+}
+
+// applyStyleGroup walks a v1 style group: s.Of(a, b, …), s.When(cond, s.Of(…)),
+// and any directly nested s.* calls; each style call lands in the node's attrs.
+func (w *walker) applyStyleGroup(args []ast.Expr, n *Node, sc *scope) {
+	for _, a := range args {
+		w.styleExpr(a, n, sc)
+	}
+}
+
+// styleExpr extracts the styles of one style expression: a call s.X(…) is a
+// style method; s.Of(…)/s.When(…) recurse into their arguments.
+func (w *walker) styleExpr(e ast.Expr, n *Node, sc *scope) {
+	call, ok := e.(*ast.CallExpr)
+	if !ok {
+		return
+	}
+	pkgName, fnName, _, _ := w.resolveCall(call, sc)
+	if pkgName == "" {
+		return
+	}
+	switch fnName {
+	case "Of", "Hover", "Pressed", "Focused", "FocusVisible", "Disabled",
+		"Checked", "Invalid", "FocusWithin", "GroupHover", "GroupPressed",
+		"GroupFocusWithin", "Enter", "Exit", "When", "If":
+		// Combinators: their arguments are more style expressions. The
+		// states (hover &c.) are designer-relevant, so their styles land in
+		// the same attrs.
+		for _, a := range call.Args {
+			w.styleExpr(a, n, sc)
+		}
+		return
+	}
+	w.a.st.StyleCalls++
+	if css, ok := styleCSS(fnName, call.Args, sc, w); ok {
+		for k, v := range css {
+			n.Attr[k] = v
+		}
+		w.a.st.StyleCSS++
+	} else {
+		w.a.st.StyleIgnore++ // behavior/accessibility: no visual effect
 	}
 }
 
@@ -452,7 +560,9 @@ func (a *analyzer) resolveFunc(p *packages.Package, call *ast.CallExpr) (string,
 	if !ok || fn.Pkg() == nil {
 		return "", nil, false
 	}
-	if fn.Signature().Params().Len() != 1 || fn.Signature().Results().Len() != 0 {
+	sig := fn.Signature()
+	// v0 views take one *ui.Context; v1 views take nothing. Both recurse.
+	if sig.Params().Len() > 1 || sig.Results().Len() != 0 {
 		return "", nil, false
 	}
 	path := fn.Pkg().Path()

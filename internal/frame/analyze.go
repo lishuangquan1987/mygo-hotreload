@@ -66,6 +66,10 @@ type analyzer struct {
 	views  []*viewFunc
 	uiPath string
 	st     Stats
+	// signals holds the struct-field signals a constructor wires up
+	// (a.page = ui.NewSignal(0) → key "a.page", init "0"): the state a
+	// view reads before any view code runs.
+	signals map[string]string
 }
 
 // Run analyzes the project and writes the site to opts.Out.
@@ -119,6 +123,7 @@ func Run(opts Options) (*Stats, error) {
 	}
 
 	t1 := time.Now()
+	a.discoverSignals()
 	a.collect()
 	a.st.WalkMS = ms(time.Since(t1))
 
@@ -134,6 +139,51 @@ func Run(opts Options) (*Stats, error) {
 }
 
 func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
+
+// discoverSignals scans the analyzed packages for `x.field = ui.NewSignal(lit)`
+// assignments (constructor form of the v1 state) so views reading x.field
+// render live cells with the right initial value.
+func (a *analyzer) discoverSignals() {
+	a.signals = map[string]string{}
+	for _, p := range a.pkgs {
+		for _, f := range p.Syntax {
+			ast.Inspect(f, func(n ast.Node) bool {
+				assign, ok := n.(*ast.AssignStmt)
+				if !ok || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 {
+					return true
+				}
+				sel, ok := assign.Lhs[0].(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				recv, ok := sel.X.(*ast.Ident)
+				if !ok {
+					return true
+				}
+				call, ok := assign.Rhs[0].(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				csel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok || (csel.Sel.Name != "NewSignal" && csel.Sel.Name != "Signal") {
+					return true
+				}
+				if pkg, _ := csel.X.(*ast.Ident); pkg == nil || pkg.Name != "ui" {
+					return true
+				}
+				key := recv.Name + "." + sel.Sel.Name
+				init := "null"
+				if len(call.Args) == 1 {
+					if lit, ok := call.Args[0].(*ast.BasicLit); ok {
+						init = lit.Value
+					}
+				}
+				a.signals[key] = init
+				return true
+			})
+		}
+	}
+}
 
 func sameDir(a, b string) bool {
 	ra, err1 := filepath.EvalSymlinks(a)
@@ -156,8 +206,11 @@ func findUIPath(pkgs []*packages.Package) string {
 	return "github.com/egoist/mygo/ui"
 }
 
-// collect finds view functions: funcs/methods taking exactly one *ui.Context
-// and returning nothing. Test files are skipped.
+// collect finds view functions of both mygo generations:
+//   - v0: funcs/methods taking exactly one *ui.Context, returning nothing
+//   - v1: funcs/methods taking no arguments, returning nothing
+//
+// Test files are skipped.
 func (a *analyzer) collect() {
 	for _, p := range a.pkgs {
 		for _, f := range p.Syntax {
@@ -171,18 +224,24 @@ func (a *analyzer) collect() {
 					continue
 				}
 				sig := tf.Signature()
-				if sig.Params().Len() != 1 || sig.Results().Len() != 0 {
+				if sig.Results().Len() != 0 {
 					continue
 				}
-				pt, ok := sig.Params().At(0).Type().(*types.Pointer)
-				if !ok {
-					continue
-				}
-				named, ok := pt.Elem().(*types.Named)
-				if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
-					continue
-				}
-				if named.Obj().Pkg().Path() != a.uiPath {
+				// v0: the one parameter is *ui.Context.
+				if sig.Params().Len() == 1 {
+					pt, ok := sig.Params().At(0).Type().(*types.Pointer)
+					if !ok {
+						continue
+					}
+					named, ok := pt.Elem().(*types.Named)
+					if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
+						continue
+					}
+					if named.Obj().Pkg().Path() != a.uiPath {
+						continue
+					}
+				} else if sig.Params().Len() != 0 {
+					// v1 views take nothing; anything else is not a view.
 					continue
 				}
 				recv := recvName(fn)

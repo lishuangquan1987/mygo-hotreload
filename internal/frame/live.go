@@ -59,11 +59,11 @@ func (cs *compState) declareCell(name, key, init string) *cell {
 			typ = "string"
 		}
 	}
-	c := &cell{name: "s_" + name, key: key, init: init, typ: typ}
+	c := &cell{name: "s_" + jsSafe(name), key: key, init: init, typ: typ}
 	// Compiled expressions read and write cells through the state object
 	// (S.s_saved), never as parameters: new Function receives *copies* of its
 	// arguments, so an assignment to a parameter would silently miss S.
-	c.name = "S.s_" + name
+	c.name = "S.s_" + jsSafe(name)
 	cs.cells = append(cs.cells, c)
 	cs.cellsBy[name] = c
 	return c
@@ -98,6 +98,9 @@ func (w *walker) declareLocal(name string, rhs ast.Expr, sc *scope) bool {
 		}
 	}
 	k, _ := strconv.Unquote(key)
+	if sc.state == nil {
+		return false
+	}
 	sc.state.declareCell(name, k, init)
 	return true
 }
@@ -136,7 +139,7 @@ func (w *walker) expr(e ast.Expr, sc *scope) (js string, ok bool) {
 		case "nil":
 			return "null", true
 		}
-		if c := sc.state.cellFor(x.Name); c != nil {
+		if c := sc.cellFor(x.Name); c != nil {
 			return c.name, true
 		}
 		if v, ok := evalExpr(e, sc, w); ok {
@@ -149,7 +152,7 @@ func (w *walker) expr(e ast.Expr, sc *scope) (js string, ok bool) {
 	case *ast.StarExpr:
 		// *saved reads the cell; *n for a pointer-to-number is the same.
 		if id, isID := x.X.(*ast.Ident); isID {
-			if c := sc.state.cellFor(id.Name); c != nil {
+			if c := sc.cellFor(id.Name); c != nil {
 				return c.name, true
 			}
 		}
@@ -173,6 +176,14 @@ func (w *walker) expr(e ast.Expr, sc *scope) (js string, ok bool) {
 	case *ast.CallExpr:
 		return w.callExpr(x, sc)
 	case *ast.SelectorExpr:
+		// a.page — a struct field holding a Signal: the constructor wired it
+		// (discoverSignals), so the page keeps it as a cell and reads compile.
+		if id, ok := x.X.(*ast.Ident); ok {
+			key := id.Name + "." + x.Sel.Name
+			if c := sc.cellFor(key); c != nil {
+				return c.name, true
+			}
+		}
 		if v, ok := evalExpr(e, sc, w); ok {
 			if _, err := strconv.ParseFloat(v, 64); err == nil {
 				return v, true
@@ -353,10 +364,18 @@ func (w *walker) stmtJS(st ast.Stmt, sc *scope) (string, bool) {
 		// A side effect the page can show: ant.Message(c, "text") renders a
 		// toast; it is compiled as a runtime call, not a state change.
 		if call, ok := x.X.(*ast.CallExpr); ok {
-			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && strings.HasPrefix(sel.Sel.Name, "Message") {
-				if len(call.Args) >= 2 {
-					if t, ok := w.expr(call.Args[1], sc); ok {
-						return "M.toast(" + t + ")", true
+			if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+				// sig.Set(v) / sig.Update(fn) — the v1 write to a state cell.
+				if sel.Sel.Name == "Set" || sel.Sel.Name == "Update" {
+					if js, ok := w.signalMethod(call, sc); ok {
+						return js, true
+					}
+				}
+				if strings.HasPrefix(sel.Sel.Name, "Message") {
+					if len(call.Args) >= 2 {
+						if t, ok := w.expr(call.Args[1], sc); ok {
+							return "M.toast(" + t + ")", true
+						}
 					}
 				}
 			}
@@ -379,7 +398,7 @@ func (w *walker) stmtJS(st ast.Stmt, sc *scope) (string, bool) {
 func (w *walker) assignTarget(e ast.Expr, sc *scope) (string, bool) {
 	if star, ok := e.(*ast.StarExpr); ok {
 		if id, ok := star.X.(*ast.Ident); ok {
-			if c := sc.state.cellFor(id.Name); c != nil {
+			if c := sc.cellFor(id.Name); c != nil {
 				return c.name, true
 			}
 		}
@@ -387,13 +406,144 @@ func (w *walker) assignTarget(e ast.Expr, sc *scope) (string, bool) {
 	return "", false
 }
 
+// declareSignal registers `name := ui.NewSignal(init)` — the v1 state form.
+// A Signal reads like a value (a.page, saved) and writes through .Set(v) /
+// .Update(fn); the page models it as a cell whose Go name is the variable.
+func (w *walker) declareSignal(name string, rhs ast.Expr, sc *scope) bool {
+	call, ok := rhs.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || (sel.Sel.Name != "NewSignal" && sel.Sel.Name != "Signal") {
+		return false
+	}
+	if pkg, _ := sel.X.(*ast.Ident); pkg == nil || pkg.Name != "ui" {
+		return false
+	}
+	init := "null"
+	if len(call.Args) == 1 {
+		if v, ok := w.expr(call.Args[0], sc); ok {
+			init = v
+		}
+	}
+	if sc.state == nil {
+		return false
+	}
+	c := sc.state.declareCell(name, name, init)
+	_ = c
+	return true
+}
+
+// signalMethod compiles `sig.Set(v)` / `sig.Update(fn)` statements: the v1
+// writes to a state cell, the counterpart of v0's `*saved = true`.
+func (w *walker) signalMethod(call *ast.CallExpr, sc *scope) (string, bool) {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return "", false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	if !ok {
+		return "", false
+	}
+	c := sc.cellFor(id.Name)
+	if c == nil {
+		return "", false
+	}
+	switch sel.Sel.Name {
+	case "Set":
+		if len(call.Args) == 1 {
+			if v, ok := w.expr(call.Args[0], sc); ok {
+				return c.name + " = " + v, true
+			}
+		}
+	case "Update":
+		// .Update(func(v int) int { return v + 1 }): the page applies the
+		// same function to the current value when the body compiles.
+		if len(call.Args) == 1 {
+			if fn, ok := call.Args[0].(*ast.FuncLit); ok && len(fn.Body.List) == 1 {
+				if ret, ok2 := fn.Body.List[0].(*ast.ReturnStmt); ok2 && len(ret.Results) == 1 {
+					// Inside the body, the parameter reads as the cell.
+					param := ""
+					if fn.Type.Params != nil && len(fn.Type.Params.List) > 0 && len(fn.Type.Params.List[0].Names) > 0 {
+						param = fn.Type.Params.List[0].Names[0].Name
+					}
+					sub := &scope{parent: sc, vars: map[string]*Node{}, a: sc.a, pkg: sc.pkg, state: sc.state, ctxVar: sc.ctxVar}
+					if param != "" {
+						sub.vars[param] = &Node{Kind: "data", Tag: "cell"}
+						sub.vars[param].Attr = map[string]string{"cell": c.name}
+					}
+					// Compile the return expression with the parameter bound
+					// to the cell by a shim: evaluate expr with param → cell.
+					if js, ok3 := w.signalUpdateExpr(ret.Results[0], param, c.name, sub); ok3 {
+						return c.name + " = " + js, true
+					}
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+// signalUpdateExpr compiles the Update function's return expression, reading
+// the parameter as the current cell value.
+func (w *walker) signalUpdateExpr(e ast.Expr, param, cellJS string, sc *scope) (string, bool) {
+	// Rewrite param → cell by a scoped alias: the expr compiler resolves
+	// idents through vars; a var mapping to a pseudo-node whose Attr["cell"]
+	// marks it. Simplest honest path: textual substitution of the param name
+	// after compiling against a scope where the param resolves to the cell.
+	if param != "" {
+		if id, ok := e.(*ast.Ident); ok && id.Name == param {
+			return cellJS, true
+		}
+		if be, ok := e.(*ast.BinaryExpr); ok {
+			a, aok := w.signalUpdateExpr(be.X, param, cellJS, sc)
+			b, bok := w.signalUpdateExpr(be.Y, param, cellJS, sc)
+			if aok && bok {
+				return "(" + a + " " + binOp(be.Op) + " " + b + ")", true
+			}
+			// One side may be a plain literal the expr compiler knows.
+			if aok {
+				if b2, bok2 := w.expr(be.Y, sc); bok2 {
+					return "(" + a + " " + binOp(be.Op) + " " + b2 + ")", true
+				}
+			}
+			if bok {
+				if a2, aok2 := w.expr(be.X, sc); aok2 {
+					return "(" + a2 + " " + binOp(be.Op) + " " + b + ")", true
+				}
+			}
+			return "", false
+		}
+		if ue, ok := e.(*ast.UnaryExpr); ok && ue.Op == token.SUB {
+			if a, aok := w.signalUpdateExpr(ue.X, param, cellJS, sc); aok {
+				return "(-" + a + ")", true
+			}
+		}
+		if pe, ok := e.(*ast.ParenExpr); ok {
+			return w.signalUpdateExpr(pe.X, param, cellJS, sc)
+		}
+		if call, ok := e.(*ast.CallExpr); ok {
+			return w.callExpr(call, sc)
+		}
+		if bl, ok := e.(*ast.BasicLit); ok {
+			_ = bl
+			return w.expr(e, sc)
+		}
+		return w.expr(e, sc)
+	}
+	return w.expr(e, sc)
+}
+
 // bindTarget names the cell a text input is bound to: the argument is the
 // cell itself (a *string from ui.Local, passed as `v`), or its address.
 func (w *walker) bindTarget(e ast.Expr, sc *scope) (string, bool) {
 	switch x := e.(type) {
 	case *ast.Ident:
-		if c := sc.state.cellFor(x.Name); c != nil {
-			return c.name, true
+		if sc.state != nil {
+			if c := sc.cellFor(x.Name); c != nil {
+				return c.name, true
+			}
 		}
 	case *ast.UnaryExpr:
 		if x.Op == token.AND {
@@ -436,3 +586,17 @@ func jsEscape(s string) string {
 }
 
 var _ = fmt.Sprintf
+
+// cellFor is a nil-safe lookup: scopes created outside a page render (local
+// helper funcs walked without a state) have no cells.
+func (sc *scope) cellFor(name string) *cell {
+	if sc == nil || sc.state == nil {
+		return nil
+	}
+	return sc.state.cellFor(name)
+}
+// jsSafe turns a Go-side cell key into a JS identifier fragment: struct
+// signal keys carry a dot (a.page), which an identifier cannot.
+func jsSafe(name string) string {
+	return strings.NewReplacer(".", "_", "[", "_", "]", "_").Replace(name)
+}

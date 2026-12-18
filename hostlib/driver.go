@@ -80,7 +80,14 @@ func (d *driver) KeyUp(key string) bool {
 func (d *driver) SetDark(dark bool)      { d.tt.SetDark(dark) }
 func (d *driver) Resize(w, h float32)    { d.tt.Resize(w, h) }
 func (d *driver) SetScale(scale float32) { d.tt.SetScale(scale) }
-func (d *driver) TextInputActive() bool  { return false }
+
+// TextInputActive reports whether the focused element takes text, as the
+// window tells input methods. The page uses it to route typed keys: while
+// a text field holds the focus, "r" must type, not rebuild the preview.
+func (d *driver) TextInputActive() bool {
+	active, _ := d.tt.TextInputActive()
+	return active
+}
 
 func (d *driver) Find(text string) (rect, bool) {
 	r, ok := d.tt.Find(text)

@@ -9,6 +9,7 @@ package frame
 import (
 	"fmt"
 	"go/ast"
+	"go/types"
 	"strings"
 )
 
@@ -17,6 +18,13 @@ import (
 func buildComponent(n *Node, args []ast.Expr, sc *scope, w *walker) {
 	// children func args are handled generically: any trailing func() arg
 	defer func() {}()
+
+	// Two generations share one mapping: v0 calls lead with *ui.Context,
+	// v1 calls don't. Strip a leading context argument so every table below
+	// sees the same layout (label first, options after).
+	if len(args) > 0 && w.isContextArg(args[0], sc) {
+		args = args[1:]
+	}
 
 	if strings.HasPrefix(n.Tag, "ant.") {
 		applyAnt(n, n.Tag, args, sc, w)
@@ -30,39 +38,39 @@ func buildComponent(n *Node, args []ast.Expr, sc *scope, w *walker) {
 	case "row", "col", "box", "scroll", "grid", "space":
 		// containers: attrs come from builder methods
 	case "text":
-		if len(args) >= 2 {
-			setText(n, args[1], sc, w)
+		if len(args) >= 1 {
+			setText(n, args[0], sc, w)
 		}
 	case "title":
-		if len(args) >= 2 {
-			setText(n, args[1], sc, w)
+		if len(args) >= 1 {
+			setText(n, args[0], sc, w)
 		}
 		level := 3
-		if len(args) >= 3 {
-			level = intFromArgs(args[2:], sc, w)
+		if len(args) >= 1 {
+			level = intFromArgs(args[1:], sc, w)
 		}
 		n.Classes = append(n.Classes, fmt.Sprintf("ant-title-%d", level))
 		n.Comp = "title"
 	case "paragraph":
 		n.Comp = "paragraph"
-		if len(args) >= 2 {
-			setText(n, args[1], sc, w)
+		if len(args) >= 1 {
+			setText(n, args[0], sc, w)
 		}
 	case "button":
-		if len(args) >= 2 {
-			setText(n, args[1], sc, w)
+		if len(args) >= 1 {
+			setText(n, args[0], sc, w)
 		}
 		n.Comp = "button"
 	case "input":
 		n.Comp = "input"
 	case "tag":
-		if len(args) >= 2 {
-			setText(n, args[1], sc, w)
+		if len(args) >= 1 {
+			setText(n, args[0], sc, w)
 		}
 		n.Comp = "tag"
 	case "checkbox":
-		if len(args) >= 3 {
-			setText(n, args[2], sc, w)
+		if len(args) >= 1 {
+			setText(n, args[0], sc, w)
 		}
 		n.Comp = "checkbox"
 	case "switch":
@@ -70,20 +78,20 @@ func buildComponent(n *Node, args []ast.Expr, sc *scope, w *walker) {
 	case "slider":
 		n.Comp = "slider"
 	case "progress":
-		if len(args) >= 2 {
-			if v, ok := evalExpr(args[1], sc, w); ok {
+		if len(args) >= 1 {
+			if v, ok := evalExpr(args[0], sc, w); ok {
 				n.Attr["data-value"] = v
 			}
 		}
 		n.Comp = "progress"
 	case "alert":
-		if len(args) >= 2 {
-			setText(n, args[1], sc, w)
+		if len(args) >= 1 {
+			setText(n, args[0], sc, w)
 		}
 		n.Comp = "alert"
 	case "avatar":
-		if len(args) >= 2 {
-			setText(n, args[1], sc, w)
+		if len(args) >= 1 {
+			setText(n, args[0], sc, w)
 		}
 		n.Comp = "avatar"
 	case "divider":
@@ -93,23 +101,23 @@ func buildComponent(n *Node, args []ast.Expr, sc *scope, w *walker) {
 	case "img":
 		n.Comp = "img"
 	case "message":
-		if len(args) >= 2 {
-			setText(n, args[1], sc, w)
+		if len(args) >= 1 {
+			setText(n, args[0], sc, w)
 		}
 		n.Comp = "message"
 	case "statistic":
-		if len(args) >= 2 {
-			setText(n, args[1], sc, w)
+		if len(args) >= 1 {
+			setText(n, args[0], sc, w)
 		}
 		n.Comp = "statistic"
 	case "sidebaritem":
-		if len(args) >= 3 {
-			setText(n, args[2], sc, w)
+		if len(args) >= 1 {
+			setText(n, args[0], sc, w)
 		}
 		n.Comp = "sidebaritem"
 	case "card":
-		if len(args) >= 2 {
-			setText(n, args[1], sc, w)
+		if len(args) >= 1 {
+			setText(n, args[0], sc, w)
 		}
 		n.Comp = "card"
 	}
@@ -125,21 +133,21 @@ func applyAnt(n *Node, tag string, args []ast.Expr, sc *scope, w *walker) {
 	switch name {
 	case "Button":
 		n.Comp = "button"
-		if len(args) >= 2 {
-			setText(n, args[1], sc, w)
+		if len(args) >= 1 {
+			setText(n, args[0], sc, w)
 		}
 	case "Paragraph":
 		n.Comp = "paragraph"
-		if len(args) >= 2 {
-			setText(n, args[1], sc, w)
+		if len(args) >= 1 {
+			setText(n, args[0], sc, w)
 		}
 	case "TextInput":
 		n.Comp = "input"
 		// The second argument is the binding: a ui.Local cell (*string). The
 		// page writes typed text straight into that cell, so a view that
 		// renders the cell elsewhere updates as the user types.
-		if len(args) >= 2 {
-			if js, ok := w.bindTarget(args[1], sc); ok {
+		if len(args) >= 1 {
+			if js, ok := w.bindTarget(args[0], sc); ok {
 				n.Bind = js
 			}
 		}
@@ -147,17 +155,17 @@ func applyAnt(n *Node, tag string, args []ast.Expr, sc *scope, w *walker) {
 		n.Comp = "tag"
 	case "Title":
 		n.Comp = "title"
-		if len(args) >= 2 {
-			setText(n, args[1], sc, w)
+		if len(args) >= 1 {
+			setText(n, args[0], sc, w)
 		}
-		if len(args) >= 3 {
-			level := intFromArgs(args[2:], sc, w)
+		if len(args) >= 1 {
+			level := intFromArgs(args[1:], sc, w)
 			n.Classes = append(n.Classes, fmt.Sprintf("ant-title-%d", level))
 		}
 	case "Checkbox":
 		n.Comp = "checkbox"
-		if len(args) >= 3 {
-			setText(n, args[2], sc, w)
+		if len(args) >= 1 {
+			setText(n, args[0], sc, w)
 		}
 	case "Switch":
 		n.Comp = "switch"
@@ -165,45 +173,45 @@ func applyAnt(n *Node, tag string, args []ast.Expr, sc *scope, w *walker) {
 		n.Comp = "slider"
 	case "Progress":
 		n.Comp = "progress"
-		if len(args) >= 2 {
-			if v, ok := evalExpr(args[1], sc, w); ok {
+		if len(args) >= 1 {
+			if v, ok := evalExpr(args[0], sc, w); ok {
 				n.Attr["data-value"] = v
 			}
 		}
 	case "Alert":
 		n.Comp = "alert"
-		if len(args) >= 2 {
-			setText(n, args[1], sc, w)
+		if len(args) >= 1 {
+			setText(n, args[0], sc, w)
 		}
 	case "Avatar":
 		n.Comp = "avatar"
-		if len(args) >= 2 {
-			setText(n, args[1], sc, w)
+		if len(args) >= 1 {
+			setText(n, args[0], sc, w)
 		}
 	case "Divider":
 		n.Comp = "divider"
 	case "Message":
 		n.Comp = "message"
-		if len(args) >= 2 {
-			setText(n, args[1], sc, w)
+		if len(args) >= 1 {
+			setText(n, args[0], sc, w)
 		}
 	case "Statistic":
 		n.Comp = "statistic"
-		if len(args) >= 2 {
-			setText(n, args[1], sc, w)
+		if len(args) >= 1 {
+			setText(n, args[0], sc, w)
 		}
 	case "SidebarItem":
 		n.Comp = "sidebaritem"
-		if len(args) >= 3 {
-			setText(n, args[2], sc, w)
+		if len(args) >= 1 {
+			setText(n, args[0], sc, w)
 		}
 	case "Icon":
 		n.Comp = "icon"
 	case "Space":
 		n.Comp = "space"
 	case "Card":
-		if len(args) >= 2 {
-			setText(n, args[1], sc, w)
+		if len(args) >= 1 {
+			setText(n, args[0], sc, w)
 		}
 		// The body is the first plain func literal among the arguments; its
 		// position varies with how many options precede it (CardExtra and
@@ -216,34 +224,34 @@ func applyAnt(n *Node, tag string, args []ast.Expr, sc *scope, w *walker) {
 		}
 		n.Comp = "card"
 	case "Badge":
-		if len(args) >= 3 {
-			if fn, ok := args[2].(*ast.FuncLit); ok {
+		if len(args) >= 1 {
+			if fn, ok := args[0].(*ast.FuncLit); ok {
 				w.walkBlock(fn.Body, n, sc)
 			}
 		}
 		n.Comp = "badge"
 	case "Tooltip":
-		if len(args) >= 3 {
-			if fn, ok := args[2].(*ast.FuncLit); ok {
+		if len(args) >= 1 {
+			if fn, ok := args[0].(*ast.FuncLit); ok {
 				w.walkBlock(fn.Body, n, sc)
 			}
 		}
 		n.Attr["title"] = "…" // anchor text is dynamic; kept honest
 		n.Comp = "tooltip"
 	case "FormItem":
-		if len(args) >= 2 {
-			setText(n, args[1], sc, w)
+		if len(args) >= 1 {
+			setText(n, args[0], sc, w)
 		}
-		if len(args) >= 3 {
-			if fn, ok := args[2].(*ast.FuncLit); ok {
+		if len(args) >= 1 {
+			if fn, ok := args[0].(*ast.FuncLit); ok {
 				w.walkBlock(fn.Body, n, sc)
 			}
 		}
 		n.Comp = "formitem"
 	case "List":
 		n.Comp = "list"
-		if len(args) >= 4 {
-			if fn, ok := args[3].(*ast.FuncLit); ok {
+		if len(args) >= 1 {
+			if fn, ok := args[0].(*ast.FuncLit); ok {
 				w.walkBlock(fn.Body, n, sc)
 			}
 		}
@@ -301,6 +309,37 @@ func applyAnt(n *Node, tag string, args []ast.Expr, sc *scope, w *walker) {
 	}
 }
 
+// isContextArg reports whether the expression is a *ui.Context value — the
+// leading argument every v0 component call carries and v1 calls never do.
+// With type info the check is exact; without it (parse-only tests) the view's
+// own parameter name decides.
+func (w *walker) isContextArg(e ast.Expr, sc *scope) bool {
+	if sc == nil {
+		return false
+	}
+	id, ok := e.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	if sc.pkg != nil && sc.pkg.TypesInfo != nil {
+		tv, ok := sc.pkg.TypesInfo.Types[e]
+		if !ok || tv.Type == nil {
+			return false
+		}
+		pt, ok := tv.Type.(*types.Pointer)
+		if !ok {
+			return false
+		}
+		named, ok := pt.Elem().(*types.Named)
+		if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
+			return false
+		}
+		return named.Obj().Pkg().Path() == w.a.uiPath && named.Obj().Name() == "Context"
+	}
+	// Parse-only: match the enclosing view's context parameter name.
+	return sc.ctxVar != "" && id.Name == sc.ctxVar
+}
+
 // signatureRender renders a component the signature says, not the table:
 // string params become labels/text, func params become subtrees, pointers and
 // slices become labeled attributes. This is what gives every one of the 134
@@ -312,9 +351,7 @@ func signatureRender(n *Node, args []ast.Expr, sc *scope, w *walker) {
 	var texts []string
 	var labels []string
 	for i, a := range args {
-		if i == 0 {
-			continue // *ui.Context
-		}
+		_ = i // args are normalized: no leading *ui.Context in either generation
 		if fl, ok := a.(*ast.FuncLit); ok {
 			w.walkBlock(fl.Body, n, sc)
 			continue
