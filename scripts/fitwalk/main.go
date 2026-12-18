@@ -41,7 +41,8 @@ func main() {
 
 	type result struct {
 		Name    string `json:"name"`
-		W, H    int    `json:"w,h"`
+		W int    `json:"w"`
+		H int    `json:"h"`
 		Overflo bool   `json:"overflow"`
 		Err     string `json:"err,omitempty"`
 	}
