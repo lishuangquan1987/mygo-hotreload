@@ -177,12 +177,11 @@ func (w *walker) expr(e ast.Expr, sc *scope) (js string, ok bool) {
 		return w.callExpr(x, sc)
 	case *ast.SelectorExpr:
 		// a.page — a struct field holding a Signal: the constructor wired it
-		// (discoverSignals), so the page keeps it as a cell and reads compile.
-		if id, ok := x.X.(*ast.Ident); ok {
-			key := id.Name + "." + x.Sel.Name
-			if c := sc.cellFor(key); c != nil {
-				return c.name, true
-			}
+		// (discoverSignals), so the read becomes a cell. The cell is claimed
+		// lazily, only by views that actually read the field — a page never
+		// inherits state it does not touch.
+		if c := w.signalCell(x, sc); c != nil {
+			return c.name, true
 		}
 		if v, ok := evalExpr(e, sc, w); ok {
 			if _, err := strconv.ParseFloat(v, 64); err == nil {
@@ -427,12 +426,29 @@ func (w *walker) declareSignal(name string, rhs ast.Expr, sc *scope) bool {
 			init = v
 		}
 	}
-	if sc.state == nil {
-		return false
-	}
-	c := sc.state.declareCell(name, name, init)
-	_ = c
+	sc.state.declareCell(name, name, init)
 	return true
+}
+
+// signalCell resolves the state cell a .Set/.Update call writes: the signal
+// is either a view-local variable (`n := ui.NewSignal(0)`) or a struct field
+// wired by a constructor (`a.page`, claimed lazily).
+func (w *walker) signalCell(sig ast.Expr, sc *scope) *cell {
+	switch x := sig.(type) {
+	case *ast.Ident:
+		return sc.cellFor(x.Name)
+	case *ast.SelectorExpr:
+		if id, ok := x.X.(*ast.Ident); ok && sc.state != nil {
+			key := id.Name + "." + x.Sel.Name
+			if c := sc.cellFor(key); c != nil {
+				return c
+			}
+			if init, wired := w.a.signals[key]; wired {
+				return sc.state.declareCell(key, key, init)
+			}
+		}
+	}
+	return nil
 }
 
 // signalMethod compiles `sig.Set(v)` / `sig.Update(fn)` statements: the v1
@@ -442,11 +458,7 @@ func (w *walker) signalMethod(call *ast.CallExpr, sc *scope) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	id, ok := sel.X.(*ast.Ident)
-	if !ok {
-		return "", false
-	}
-	c := sc.cellFor(id.Name)
+	c := w.signalCell(sel.X, sc)
 	if c == nil {
 		return "", false
 	}
@@ -595,6 +607,7 @@ func (sc *scope) cellFor(name string) *cell {
 	}
 	return sc.state.cellFor(name)
 }
+
 // jsSafe turns a Go-side cell key into a JS identifier fragment: struct
 // signal keys carry a dot (a.page), which an identifier cannot.
 func jsSafe(name string) string {

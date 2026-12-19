@@ -12,6 +12,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"strconv"
 	"strings"
 )
 
@@ -126,8 +127,10 @@ func styleCSS(method string, args []ast.Expr, sc *scope, w *walker) (map[string]
 			m["flex-basis"] = px(v)
 		}
 	case "Width", "Height", "MinWidth", "MinHeight", "MaxWidth", "MaxHeight":
-		if v, ok := arg(0); ok && has {
-			m[prop(method)] = px(v)
+		if has {
+			if lv, lok := evalExpr(args[0], sc, w); lok {
+				m[prop(method)] = lengthCSS(lv)
+			}
 		}
 	case "WidthPercent", "HeightPercent", "MaxWidthPercent", "MaxHeightPercent",
 		"MinWidthPercent", "MinHeightPercent":
@@ -139,10 +142,13 @@ func styleCSS(method string, args []ast.Expr, sc *scope, w *walker) (map[string]
 			m[strings.ToLower(method)] = px(v)
 		}
 	case "Size":
-		if len(args) >= 2 {
+		if len(args) >= 1 {
 			if w1, ok1 := evalExpr(args[0], sc, w); ok1 {
+				m["width"] = lengthCSS(w1)
+			}
+			if len(args) >= 2 {
 				if h1, ok2 := evalExpr(args[1], sc, w); ok2 {
-					m["width"], m["height"] = px(w1), px(h1)
+					m["height"] = lengthCSS(h1)
 				}
 			}
 		}
@@ -277,162 +283,162 @@ var cssProps = map[string]bool{
 
 // styleIgnore 是"确定与外观无关"的方法（行为/无障碍/数据流），明确跳过。
 var styleIgnore = map[string]bool{
-	"Access": true,
-	"AccessAll": true,
-	"AccessByRole": true,
-	"AccessChildren": true,
-	"AccessDisabled": true,
-	"AccessHidden": true,
-	"AccessSelected": true,
-	"ActiveDescendant": true,
-	"Animate": true,
-	"AnimateColor": true,
-	"AnimatePose": true,
-	"AnimateTo": true,
-	"AnimateWith": true,
-	"Attach": true,
-	"AttachEdgeMargin": true,
-	"AttachTo": true,
-	"AttachedAnchors": true,
-	"AttachedOrigin": true,
-	"AutoComplete": true,
-	"AutoFocus": true,
-	"Autofill": true,
-	"Autocorrect": true,
-	"Busy": true,
-	"Cache": true,
-	"Changed": true,
-	"ChildExit": true,
-	"ClickModifiers": true,
-	"Clicked": true,
-	"Clicks": true,
-	"Composing": true,
-	"ContextMenu": true,
-	"Controls": true,
-	"CopyData": true,
-	"Current": true,
-	"Debug": true,
-	"DescribedBy": true,
-	"Description": true,
-	"DimDisabled": true,
-	"Dismissed": true,
-	"DoubleClicked": true,
-	"Drag": true,
-	"DragData": true,
-	"DragDataFrom": true,
-	"DragEnded": true,
-	"DragMissed": true,
-	"DragOffset": true,
-	"DragVelocity": true,
-	"DragWindow": true,
-	"Draggable": true,
-	"Dragged": true,
-	"Dragging": true,
-	"Draw": true,
-	"DrawObjects": true,
-	"DrawOver": true,
-	"DroppedFiles": true,
-	"FileDragOver": true,
-	"Focus": true,
-	"FocusGroup": true,
-	"FocusLeft": true,
-	"FocusVisible": true,
-	"FocusWithin": true,
-	"Focusable": true,
-	"Focused": true,
-	"HandleInput": true,
-	"HandleTextInput": true,
-	"HasPopup": true,
-	"HitTest": true,
-	"Hovered": true,
-	"ID": true,
-	"IgnoreInput": true,
-	"InView": true,
-	"InViewAmount": true,
-	"InViewMargin": true,
-	"InputMethod": true,
-	"Invalid": true,
-	"ErrorMessage": true,
-	"KeepFocus": true,
-	"KeepOpen": true,
-	"KeepScrollbars": true,
-	"Keyboard": true,
-	"KeyShortcuts": true,
-	"LabelledBy": true,
-	"Lang": true,
-	"LayoutBounds": true,
-	"LocalToWindow": true,
-	"LongPressed": true,
-	"Loop": true,
-	"MaximizeButton": true,
-	"Menu": true,
-	"Modal": true,
-	"Multiselectable": true,
-	"ObserveInput": true,
-	"OnPaste": true,
-	"OnTextKey": true,
-	"OnUnmount": true,
-	"OverlayShortcut": true,
-	"PassThrough": true,
-	"PopoverMenu": true,
-	"PopoverMenuButton": true,
-	"PositionInSet": true,
-	"PressCanceled": true,
-	"Pressed": true,
-	"PressedButton": true,
-	"PressedInside": true,
-	"PressedOutside": true,
-	"PressedPointer": true,
-	"PullToRefresh": true,
-	"Query": true,
-	"ReadOnly": true,
-	"ReplaceText": true,
-	"ReturnKey": true,
-	"RightClicked": true,
-	"Role": true,
-	"RoleDescription": true,
-	"RowClicked": true,
-	"RowDoubleClicked": true,
-	"RowCount": true,
-	"RowIndex": true,
-	"ScrollIntoView": true,
-	"ScrollWith": true,
-	"Search": true,
-	"Selectable": true,
-	"Selected": true,
-	"SelectedTexts": true,
-	"Selecting": true,
-	"SelectionColor": true,
-	"SetChanged": true,
-	"SetTextSelection": true,
-	"Settled": true,
-	"Shortcut": true,
-	"Sort": true,
-	"SplitLimits": true,
-	"SplitReset": true,
-	"SplitSecond": true,
-	"Spring": true,
-	"Step": true,
-	"Submitted": true,
-	"TextCaret": true,
-	"TextRanges": true,
-	"TextSelection": true,
-	"Timeline": true,
-	"Touches": true,
-	"TrackLines": true,
-	"TrackScroll": true,
-	"Truncated": true,
-	"Unselectable": true,
-	"Value": true,
-	"Velocity": true,
+	"Access":              true,
+	"AccessAll":           true,
+	"AccessByRole":        true,
+	"AccessChildren":      true,
+	"AccessDisabled":      true,
+	"AccessHidden":        true,
+	"AccessSelected":      true,
+	"ActiveDescendant":    true,
+	"Animate":             true,
+	"AnimateColor":        true,
+	"AnimatePose":         true,
+	"AnimateTo":           true,
+	"AnimateWith":         true,
+	"Attach":              true,
+	"AttachEdgeMargin":    true,
+	"AttachTo":            true,
+	"AttachedAnchors":     true,
+	"AttachedOrigin":      true,
+	"AutoComplete":        true,
+	"AutoFocus":           true,
+	"Autofill":            true,
+	"Autocorrect":         true,
+	"Busy":                true,
+	"Cache":               true,
+	"Changed":             true,
+	"ChildExit":           true,
+	"ClickModifiers":      true,
+	"Clicked":             true,
+	"Clicks":              true,
+	"Composing":           true,
+	"ContextMenu":         true,
+	"Controls":            true,
+	"CopyData":            true,
+	"Current":             true,
+	"Debug":               true,
+	"DescribedBy":         true,
+	"Description":         true,
+	"DimDisabled":         true,
+	"Dismissed":           true,
+	"DoubleClicked":       true,
+	"Drag":                true,
+	"DragData":            true,
+	"DragDataFrom":        true,
+	"DragEnded":           true,
+	"DragMissed":          true,
+	"DragOffset":          true,
+	"DragVelocity":        true,
+	"DragWindow":          true,
+	"Draggable":           true,
+	"Dragged":             true,
+	"Dragging":            true,
+	"Draw":                true,
+	"DrawObjects":         true,
+	"DrawOver":            true,
+	"DroppedFiles":        true,
+	"FileDragOver":        true,
+	"Focus":               true,
+	"FocusGroup":          true,
+	"FocusLeft":           true,
+	"FocusVisible":        true,
+	"FocusWithin":         true,
+	"Focusable":           true,
+	"Focused":             true,
+	"HandleInput":         true,
+	"HandleTextInput":     true,
+	"HasPopup":            true,
+	"HitTest":             true,
+	"Hovered":             true,
+	"ID":                  true,
+	"IgnoreInput":         true,
+	"InView":              true,
+	"InViewAmount":        true,
+	"InViewMargin":        true,
+	"InputMethod":         true,
+	"Invalid":             true,
+	"ErrorMessage":        true,
+	"KeepFocus":           true,
+	"KeepOpen":            true,
+	"KeepScrollbars":      true,
+	"Keyboard":            true,
+	"KeyShortcuts":        true,
+	"LabelledBy":          true,
+	"Lang":                true,
+	"LayoutBounds":        true,
+	"LocalToWindow":       true,
+	"LongPressed":         true,
+	"Loop":                true,
+	"MaximizeButton":      true,
+	"Menu":                true,
+	"Modal":               true,
+	"Multiselectable":     true,
+	"ObserveInput":        true,
+	"OnPaste":             true,
+	"OnTextKey":           true,
+	"OnUnmount":           true,
+	"OverlayShortcut":     true,
+	"PassThrough":         true,
+	"PopoverMenu":         true,
+	"PopoverMenuButton":   true,
+	"PositionInSet":       true,
+	"PressCanceled":       true,
+	"Pressed":             true,
+	"PressedButton":       true,
+	"PressedInside":       true,
+	"PressedOutside":      true,
+	"PressedPointer":      true,
+	"PullToRefresh":       true,
+	"Query":               true,
+	"ReadOnly":            true,
+	"ReplaceText":         true,
+	"ReturnKey":           true,
+	"RightClicked":        true,
+	"Role":                true,
+	"RoleDescription":     true,
+	"RowClicked":          true,
+	"RowDoubleClicked":    true,
+	"RowCount":            true,
+	"RowIndex":            true,
+	"ScrollIntoView":      true,
+	"ScrollWith":          true,
+	"Search":              true,
+	"Selectable":          true,
+	"Selected":            true,
+	"SelectedTexts":       true,
+	"Selecting":           true,
+	"SelectionColor":      true,
+	"SetChanged":          true,
+	"SetTextSelection":    true,
+	"Settled":             true,
+	"Shortcut":            true,
+	"Sort":                true,
+	"SplitLimits":         true,
+	"SplitReset":          true,
+	"SplitSecond":         true,
+	"Spring":              true,
+	"Step":                true,
+	"Submitted":           true,
+	"TextCaret":           true,
+	"TextRanges":          true,
+	"TextSelection":       true,
+	"Timeline":            true,
+	"Touches":             true,
+	"TrackLines":          true,
+	"TrackScroll":         true,
+	"Truncated":           true,
+	"Unselectable":        true,
+	"Value":               true,
+	"Velocity":            true,
 	"WindowDoubleClicked": true,
-	"WindowToLocal": true,
-	"Browse": true,
-	"Expanded": true,
-	"Label": true,
-	"Dividers": true,
-	"Pretty": true,
-	"Error": true,
+	"WindowToLocal":       true,
+	"Browse":              true,
+	"Expanded":            true,
+	"Label":               true,
+	"Dividers":            true,
+	"Pretty":              true,
+	"Error":               true,
 }
 
 // fallbackValue decides how an unknown-but-CSS-shaped argument becomes a value.
@@ -463,6 +469,9 @@ func kebab(s string) string {
 	return b.String()
 }
 
+// px formats a length for CSS: numbers gain "px". Lengths the v1 style
+// package encodes as sentinels (Fill, Auto, percent) are translated by
+// lengthCSS; px only sees plain numbers after that.
 func px(v string) string {
 	if v == "" {
 		return ""
@@ -471,6 +480,36 @@ func px(v string) string {
 		return v
 	}
 	return v + "px"
+}
+
+// lengthCSS translates a resolved length value to CSS: the v1 style package
+// encodes Fill/Auto/percent as negative sentinels (s.Fill == -1000100), which
+// a plain px() would turn into nonsense like "-1000100px".
+func lengthCSS(v string) string {
+	n, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		return px(v) // not a number: a CSS fragment already ("auto", "100%")
+	}
+	switch {
+	case n == -1000100: // s.Fill: all of the parent's content box
+		return "100%"
+	case n == -2: // s.Auto: the content's own size
+		return "auto"
+	case n == -3:
+		return "min-content"
+	case n == -4:
+		return "max-content"
+	case n == -5:
+		return "fit-content"
+	case n <= -1000000: // lengthPercent - p: p percent of the parent
+		p := -n - 1000000
+		pct := strconv.FormatFloat(p, 'f', -1, 64)
+		return pct + "%"
+	case n >= 0:
+		return px(v)
+	default: // negative insets (Offset) stay raw: the caller decides
+		return v
+	}
 }
 
 func pct(v string) string {

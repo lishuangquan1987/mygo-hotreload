@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/types"
+	"strconv"
 	"strings"
 )
 
@@ -164,8 +165,11 @@ func applyAnt(n *Node, tag string, args []ast.Expr, sc *scope, w *walker) {
 		}
 	case "Checkbox":
 		n.Comp = "checkbox"
-		if len(args) >= 1 {
-			setText(n, args[0], sc, w)
+		// v1: Checkbox(checked *ui.Signal[bool], label string, opts...) —
+		// the label is the first STRING argument; the checked signal is
+		// behaviour, not text.
+		if label, ok := firstStringArg(args, sc, w); ok {
+			setText(n, label, sc, w)
 		}
 	case "Switch":
 		n.Comp = "switch"
@@ -202,8 +206,10 @@ func applyAnt(n *Node, tag string, args []ast.Expr, sc *scope, w *walker) {
 		}
 	case "SidebarItem":
 		n.Comp = "sidebaritem"
-		if len(args) >= 1 {
-			setText(n, args[0], sc, w)
+		// v1: SidebarItem(id, label string, opts...) — the label is the
+		// LAST string argument (the id precedes it and stays invisible).
+		if label, ok := lastStringArg(args, sc, w); ok {
+			setText(n, label, sc, w)
 		}
 	case "Icon":
 		n.Comp = "icon"
@@ -224,36 +230,53 @@ func applyAnt(n *Node, tag string, args []ast.Expr, sc *scope, w *walker) {
 		}
 		n.Comp = "card"
 	case "Badge":
-		if len(args) >= 1 {
-			if fn, ok := args[0].(*ast.FuncLit); ok {
+		// v1: Badge(count, fn, opts...) — the body is the first func literal
+		// among the arguments (the count is a number, not a literal body).
+		for _, a := range args {
+			if fn, ok := a.(*ast.FuncLit); ok {
 				w.walkBlock(fn.Body, n, sc)
+				break
 			}
 		}
 		n.Comp = "badge"
 	case "Tooltip":
+		// v1: Tooltip(text, anchor fn, opts...) — text is the label, the
+		// first func literal is the anchor body.
 		if len(args) >= 1 {
-			if fn, ok := args[0].(*ast.FuncLit); ok {
+			setText(n, args[0], sc, w)
+		}
+		for _, a := range args[1:] {
+			if fn, ok := a.(*ast.FuncLit); ok {
 				w.walkBlock(fn.Body, n, sc)
+				break
 			}
 		}
 		n.Attr["title"] = "…" // anchor text is dynamic; kept honest
 		n.Comp = "tooltip"
 	case "FormItem":
+		// v1: FormItem(label, fn, opts...) — label first, first func literal
+		// is the form body.
 		if len(args) >= 1 {
 			setText(n, args[0], sc, w)
 		}
-		if len(args) >= 1 {
-			if fn, ok := args[0].(*ast.FuncLit); ok {
+		for _, a := range args[1:] {
+			if fn, ok := a.(*ast.FuncLit); ok {
 				w.walkBlock(fn.Body, n, sc)
+				break
 			}
 		}
 		n.Comp = "formitem"
 	case "List":
-		n.Comp = "list"
-		if len(args) >= 1 {
-			if fn, ok := args[0].(*ast.FuncLit); ok {
-				w.walkBlock(fn.Body, n, sc)
+		// v1: List(items, keyFn, rowFn, opts...) — the row renderer is the
+		// LAST func literal (the key function precedes it and is behaviour).
+		var last *ast.FuncLit
+		for _, a := range args {
+			if fn, ok := a.(*ast.FuncLit); ok {
+				last = fn
 			}
+		}
+		if last != nil {
+			w.walkBlock(last.Body, n, sc)
 		}
 	case "Table":
 		n.Comp = "table"
@@ -359,6 +382,17 @@ func signatureRender(n *Node, args []ast.Expr, sc *scope, w *walker) {
 		if v, ok2 := evalExpr(a, sc, w); ok2 {
 			texts = append(texts, v)
 			continue
+		}
+		// Not a static string: if the page runtime can evaluate it over the
+		// declared state (a signal read, a Sprintf over cells), compile it so
+		// the text tracks the state instead of freezing as a placeholder.
+		if n.Text == "" {
+			if js, ok3 := w.expr(a, sc); ok3 {
+				n.TextJS = js
+				n.Dyn = true
+				n.Text = "«" + w.exprText(a) + "»"
+				continue
+			}
 		}
 		if id, ok2 := a.(*ast.Ident); ok2 {
 			labels = append(labels, id.Name)
@@ -531,6 +565,42 @@ func applyOption(n *Node, call *ast.CallExpr, sc *scope, w *walker) {
 		name == "AutoFocus", name == "ShowCount":
 		// behavior flags: recorded, not styled
 	}
+}
+
+// firstStringArg returns the first argument that evaluates to a plain string
+// literal — the label position in v1 calls where a state argument (a checked
+// signal, a count) precedes it.
+func firstStringArg(args []ast.Expr, sc *scope, w *walker) (ast.Expr, bool) {
+	for _, a := range args {
+		if v, ok := evalExpr(a, sc, w); ok {
+			if _, err := strconv.Unquote(strconv.Quote(v)); err == nil && !looksNumeric(v) {
+				return a, true
+			}
+		}
+	}
+	return nil, false
+}
+
+// lastStringArg returns the last argument that evaluates to a plain string
+// literal — the label position when an invisible id precedes it
+// (SidebarItem(id, label)).
+func lastStringArg(args []ast.Expr, sc *scope, w *walker) (ast.Expr, bool) {
+	var found ast.Expr
+	for _, a := range args {
+		if v, ok := evalExpr(a, sc, w); ok {
+			if _, err := strconv.Unquote(strconv.Quote(v)); err == nil && !looksNumeric(v) {
+				found = a
+			}
+		}
+	}
+	return found, found != nil
+}
+
+// looksNumeric reports whether v is a plain number (a count or an id), which
+// never reads as a label.
+func looksNumeric(v string) bool {
+	_, err := strconv.ParseFloat(v, 64)
+	return err == nil
 }
 
 // setText sets literal text when it can, or an honest placeholder when it

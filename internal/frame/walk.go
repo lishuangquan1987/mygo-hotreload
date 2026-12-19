@@ -89,11 +89,6 @@ func (a *analyzer) newWalker() *walker {
 func (w *walker) walkFunc(v *viewFunc) *Node {
 	root := &Node{Kind: "page", Comp: "page", Tag: v.name}
 	sc := &scope{vars: map[string]*Node{}, a: w.a, pkg: v.pkg, ctxVar: paramNames(v.decl), state: newCompState()}
-	// Constructor-wired struct signals (a.page = ui.NewSignal(0)) are the
-	// page's state before any view code runs: seed them so reads compile.
-	for key, init := range w.a.signals {
-		sc.state.declareCell(key, key, init)
-	}
 	w.stmts(v.decl.Body.List, root, sc)
 	root.Live = sc.state
 	return root
@@ -430,15 +425,16 @@ func (w *walker) walkDeclBody(v *viewFunc, parent *Node) {
 // block wired to a signal.
 func (w *walker) isUIShow(call *ast.CallExpr, sc *scope) bool {
 	pkgName, fnName, native, _ := w.resolveCall(call, sc)
-	_ = sc
 	return native && pkgName == "ui" && fnName == "Show"
 }
 
 // emitShow renders ui.Show(sig, func() { … }) as a live conditional whose
-// guard is the signal's cell read.
+// guard is the signal's cell read. Degenerate calls (ui.Show() with nothing
+// to show) render an honest empty branch instead of panicking.
 func (w *walker) emitShow(call *ast.CallExpr, parent *Node, sc *scope) {
-	n := &Node{Kind: "cond", Label: w.exprText(call.Args[0])}
+	n := &Node{Kind: "cond"}
 	if len(call.Args) >= 1 {
+		n.Label = w.exprText(call.Args[0])
 		if js, ok := w.expr(call.Args[0], sc); ok {
 			n.Cond = js
 			n.Dyn = true

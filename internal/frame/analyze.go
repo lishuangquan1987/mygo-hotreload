@@ -12,10 +12,10 @@ package frame
 
 import (
 	"fmt"
-	"os"
 	"go/ast"
 	"go/token"
 	"go/types"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -37,18 +37,18 @@ type Options struct {
 // Stats summarizes a run. Coverage is exact: every component call and every
 // style-method call lands in exactly one bucket, so the sum is the total.
 type Stats struct {
-	Views      int
+	Views       int
 	CompTotal   int // visual component factory calls
 	CompMapped  int // rendered (bespoke mapping or signature-driven)
 	CompNonVis  int // calls that return no Element: skipped by design
-	StyleCalls int
-	StyleCSS   int
+	StyleCalls  int
+	StyleCSS    int
 	StyleIgnore int // behavior/accessibility methods: no visual effect
-	Cond       int
-	Loop       int
-	LoadMS     float64
-	WalkMS     float64
-	RenderMS   float64
+	Cond        int
+	Loop        int
+	LoadMS      float64
+	WalkMS      float64
+	RenderMS    float64
 }
 
 type viewFunc struct {
@@ -93,7 +93,7 @@ func Run(opts Options) (*Stats, error) {
 
 	t0 := time.Now()
 	cfg := &packages.Config{
-		Fset:  a.fset,
+		Fset: a.fset,
 		Mode: packages.NeedName | packages.NeedSyntax | packages.NeedTypes |
 			packages.NeedTypesInfo | packages.NeedDeps | packages.NeedImports | packages.NeedModule,
 		Dir:   opts.Project,

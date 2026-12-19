@@ -469,8 +469,12 @@ func renderNode(n *Node) string {
 			text = fmt.Sprintf(`<span class="hd"%s>%s</span>`, live, htmlEsc(n.Text))
 		}
 		return fmt.Sprintf(`<div class="ant-item%s" style="%s">%s%s%s</div>`, dyn, htmlEsc(style), text, sub, inner)
-	case "list", "table", "tooltip", "select2":
+	case "list", "table", "select2":
 		return fmt.Sprintf(`<div class="ph%s" style="%s">%s · %s</div>`, dyn, htmlEsc(style), htmlEsc(n.Tag), htmlEsc(n.Args))
+	case "tooltip":
+		// The anchor body is walked into children (applyAnt): render it; the
+		// label stays in the title attribute, as the hover text does.
+		return fmt.Sprintf(`<span class="ant-tooltip%s" style="%s" title="%s">%s</span>`, dyn, htmlEsc(style), htmlEsc(n.Text), inner)
 	default:
 		if n.Kind == "cond" {
 			// A live guard shows only the branch that is true now; a guard the
@@ -543,6 +547,9 @@ func attrStyle(m map[string]string) string {
 	for _, k := range keys {
 		if m[k] == "" || m[k] == "0px" {
 			continue // dynamic args that resolved to nothing
+		}
+		if k == "title" || strings.HasPrefix(k, "data-") {
+			continue // element attributes, not CSS declarations
 		}
 		fmt.Fprintf(&b, "%s:%s;", k, m[k])
 	}

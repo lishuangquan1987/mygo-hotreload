@@ -4,7 +4,7 @@
 // view where it does is displayed incompletely — exactly the bug class the
 // grow-only fit is supposed to prevent.
 //
-//   go run ./scripts/fitwalk <addr>
+//	go run ./scripts/fitwalk <addr>
 //
 // Requires a running preview of the target project (the tool registers all
 // views via /api/view).
@@ -41,8 +41,8 @@ func main() {
 
 	type result struct {
 		Name    string `json:"name"`
-		W int    `json:"w"`
-		H int    `json:"h"`
+		W       int    `json:"w"`
+		H       int    `json:"h"`
 		Overflo bool   `json:"overflow"`
 		Err     string `json:"err,omitempty"`
 	}
