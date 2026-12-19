@@ -76,6 +76,15 @@ func imageRegion() (base, size uintptr, err error) {
 // patchTextInProcess rewrites each patch's literal in this process's image and
 // reports how many were applied. Reading and writing go through the process
 // APIs, so no Go pointer ever aliases the image.
+//
+// Accepted behaviour: matches are raw byte substrings of the whole image, and
+// the loaded image carries no literal boundaries (a Go string's length lives
+// in code far away from its data), so a patch can land inside a longer
+// literal — rewriting 确定→确认 also rewrites the tail of 未确定. That diverges
+// from what a recompile of the same edit would do, but only for literals that
+// contain each other, the length is preserved either way (so no pointer ever
+// dangles), and the fallback stays available: a patch pair that must not
+// touch substrings can be withdrawn and served by a recompile instead.
 func patchTextInProcess(pairs []TextPatch) (int, error) {
 	base, size, err := imageRegion()
 	if err != nil {

@@ -2,22 +2,34 @@
 
 The registration keys the host accepts: cross-package views register as
 <dir-stem>.<Func>, same-package methods as <Recv>.<Name>, same-package
-functions as <Name>. Output: '.tmp'/view-names.json (a JSON array).
+functions as <Name>. Output: .tmp/view-names.json (a JSON array).
 
-Run: python '.tmp'/view_names.py [project]
+Run: python scripts/view_names.py [project]
 """
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOL = ROOT / ".bin" / "mygo-preview.exe"
-PROJECT = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT.parent / "mygo-antdesign"
-OUT = ROOT / "'.tmp'" / "view-names.json"
+OUT_DIR = ROOT / ".tmp"
+OUT = OUT_DIR / "view-names.json"
 
-raw = subprocess.run([str(TOOL), "-list", str(PROJECT)], capture_output=True, text=True).stdout
-entries = json.loads(raw)
+PROJECT = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT.parent / "mygo-antdesign"
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+if not TOOL.exists():
+    sys.exit(f"tool not built: {TOOL} (run: go build -o .bin/mygo-preview.exe ./cmd/mygo-preview)")
+if not PROJECT.exists():
+    sys.exit(f"project not found: {PROJECT}")
+run = subprocess.run([str(TOOL), "-list", str(PROJECT)], capture_output=True, text=True)
+if run.returncode != 0:
+    sys.exit(f"-list failed (exit {run.returncode}): {run.stderr.strip() or run.stdout.strip()}")
+try:
+    entries = json.loads(run.stdout)
+except ValueError as e:
+    sys.exit(f"-list printed no usable JSON (exit {run.returncode}): {e}\n--- stdout ---\n{run.stdout[:500]}")
 names = []
 seen = set()
 for e in entries:

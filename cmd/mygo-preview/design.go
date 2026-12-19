@@ -74,14 +74,25 @@ func readThemeMap(path string) map[string]any {
 	return m
 }
 
-// sourceVersion hashes mtimes of the watched files into a stable number; the
-// browser reloads when it changes.
+// sourceVersion turns the watched files into a stable number the browser
+// reloads on when it changes. Files are read and hashed, not stat'ed: on
+// NTFS a same-length overwrite can leave ModTime where it was — exactly the
+// edit design mode exists to show — so mtime cannot be trusted to detect
+// anything. The files are already read on every request by the interpreter,
+// so reading them here is no extra cost class.
 func sourceVersion(root string) int64 {
 	var h int64
 	for _, f := range watchFiles(root) {
-		if fi, err := os.Stat(f); err == nil {
-			h += fi.ModTime().UnixNano()
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
 		}
+		// FNV-1a per file, folded into one accumulator: cheap, order-independent
+		// within one file's content, and it changes whenever any byte does.
+		for _, c := range b {
+			h = (h ^ int64(c)) * 1099511628211
+		}
+		h += int64(len(b)) // distinguish empty from absent
 	}
 	return h
 }

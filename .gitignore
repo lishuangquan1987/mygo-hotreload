@@ -30,3 +30,5 @@ golive
 /preview.exe
 /main.exe
 /mygo-frame.exe
+/hotreload.exe
+/live.exe

@@ -17,12 +17,10 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 )
 
 // runAt switches the running preview of the module that owns file to the view
@@ -91,8 +89,7 @@ func runAt(file string, line int) {
 // trySwitch POSTs /api/view and reports whether the host accepted the name.
 func trySwitch(base, name string) (ms float64, errStr string, ok bool) {
 	body, _ := json.Marshal(map[string]string{"name": name})
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Post(strings.TrimSuffix(base, "/")+"/api/view", "application/json", strings.NewReader(string(body)))
+	resp, err := httpClient.Post(strings.TrimSuffix(base, "/")+"/api/view", "application/json", strings.NewReader(string(body)))
 	if err != nil {
 		return 0, err.Error(), false
 	}
@@ -113,7 +110,7 @@ func trySwitch(base, name string) (ms float64, errStr string, ok bool) {
 // (scroll-to-find included). It is the fallback for views that live in other
 // packages than the one the preview was started for.
 func clickLabel(base, label string) error {
-	resp, err := http.Get(base + "/api/click?text=" + url.PathEscape(label))
+	resp, err := httpClient.Get(base + "/api/click?text=" + url.PathEscape(label))
 	if err != nil {
 		return err
 	}

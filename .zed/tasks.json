@@ -8,6 +8,8 @@
     "show_summary": true
   },
   {
+    // "$ZED_ROW is the editor's 1-based cursor line, the same base the tool's
+    // -line contract and the VSCode CodeLens (selection.active.line + 1) use."
     "label": "mygo: preview this view",
     "command": [".bin\\mygo-preview.exe", "-at", "$ZED_FILE", "-line", "$ZED_ROW"],
     "use_new_terminal": false,

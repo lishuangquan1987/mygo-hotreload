@@ -80,10 +80,30 @@ type config struct {
 	tag string
 }
 
+// urlMu guards config.url: the workspace opener goroutine (runWorkspace)
+// reads it while each project's supervisor writes it, and a string field is
+// not safe to touch from two goroutines. A package-level mutex instead of a
+// field keeps config copyable by value.
+var urlMu sync.Mutex
+
+// setURL records where the running host listens.
+func (c *config) setURL(u string) {
+	urlMu.Lock()
+	c.url = u
+	urlMu.Unlock()
+}
+
+// getURL reports where the running host listens ("" when unknown yet).
+func (c *config) getURL() string {
+	urlMu.Lock()
+	defer urlMu.Unlock()
+	return c.url
+}
+
 // baseURL is where the running preview can be reached.
 func (c *config) baseURL() string {
-	if c.url != "" {
-		return c.url
+	if u := c.getURL(); u != "" {
+		return u
 	}
 	return "http://" + c.addr
 }
@@ -234,7 +254,7 @@ func runWorkspace(jobs []job, cfg *config) {
 			// Open the first project to come up; the switcher carries the rest.
 			for i := 0; i < 240; i++ {
 				time.Sleep(250 * time.Millisecond)
-				if u := jobs[0].cfg.url; u != "" {
+				if u := jobs[0].cfg.getURL(); u != "" {
 					openBrowser(u)
 					return
 				}

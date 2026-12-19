@@ -30,7 +30,11 @@ func newTester(view any, w, h float32) (tester, error) {
 }
 
 type driver struct {
-	tt *ui.Tester
+	// held is what HoldModifiers currently holds: the click's modifiers must
+	// survive the whole press (a physical ctrl+click holds Ctrl through down
+	// and up) and go up with it, never sticking to later events.
+	tt   *ui.Tester
+	held ui.Modifiers
 }
 
 func (d *driver) Image() *image.RGBA { return d.tt.Image() }
@@ -45,13 +49,23 @@ func (d *driver) Close() { d.tt.SetWindowHidden(true) }
 func (d *driver) Click(x, y float32) { d.tt.ClickAt(x, y) }
 
 func (d *driver) Press(x, y float32, mods []string) {
-	if m := d.mods(mods); m != 0 {
+	m := d.mods(mods)
+	if m != d.held {
+		// HoldModifiers holds until HoldModifiers(0): set or clear, as the
+		// physical keys would have moved between two presses.
 		d.tt.HoldModifiers(m)
+		d.held = m
 	}
 	d.tt.Press(x, y)
 }
 
-func (d *driver) Release(x, y float32) { d.tt.Release(x, y) }
+func (d *driver) Release(x, y float32) {
+	d.tt.Release(x, y)
+	if d.held != 0 {
+		d.tt.HoldModifiers(0) // the modifiers go up with the button
+		d.held = 0
+	}
+}
 
 func (d *driver) Move(x, y float32) { d.tt.Move(x, y) }
 

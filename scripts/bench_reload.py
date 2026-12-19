@@ -12,6 +12,7 @@ purpose: on Windows the tool must not outlive the command that started it, or
 its child builds get refused by the sandbox's job object (see AGENTS.md).
 """
 import os
+import json
 import shutil
 import subprocess
 import sys
@@ -26,13 +27,12 @@ DEMO = PROJECT / "samples" / "button" / "demo.go"
 SESSION = PROJECT / ".mygopreview" / "session.json"
 LOG = ROOT / ".tmp" / "bench.log"
 MARKERS = ("就地替换", "重建完成", "视图已重建")
-OLD = 'ant.Button(c, "保存", ant.Primary()'
-NEW_TEXT = 'ant.Button(c, "储存", ant.Primary()'   # same byte length: patchable
-NEW_CODE = 'ant.Button(c, "保存了", ant.Primary()'  # longer: must recompile
+OLD = 'ant.Button("保存", ant.Primary()'
+NEW_TEXT = 'ant.Button("储存", ant.Primary()'   # same byte length: patchable
+NEW_CODE = 'ant.Button("保存了", ant.Primary()'  # longer: must recompile
 
 
 def session_url(timeout=90):
-    import json
     t0 = time.time()
     while time.time() - t0 < timeout:
         if SESSION.exists():
@@ -60,6 +60,14 @@ def wait_marker(log, since, timeout=60):
     return -1, ""
 
 
+def marker_count(log) -> int:
+    try:
+        return sum(1 for l in log.read_text("utf-8", errors="replace").splitlines()
+                   if any(m in l for m in MARKERS))
+    except OSError:
+        return 0
+
+
 def main():
     if not TOOL.exists():
         sys.exit("build the tool first: go build -o .bin/mygo-preview.exe ./cmd/mygo-preview")
@@ -80,10 +88,17 @@ def main():
         print(f"cold start       : {cold:.2f}s   {url}")
         time.sleep(1.5)
         for kind in (["text", "code"] if KIND == "both" else [KIND]):
-            since = sum(1 for l in LOG.read_text("utf-8", errors="replace").splitlines()
-                        if any(m in l for m in MARKERS))
-            DEMO.write_bytes(original.replace(OLD.encode(), (NEW_TEXT if kind == "text" else NEW_CODE).encode()))
+            since = marker_count(LOG)
+            new = NEW_TEXT if kind == "text" else NEW_CODE
+            edited = original.replace(OLD.encode(), new.encode())
+            if edited == original:
+                sys.exit(f"the edit did not land: {OLD!r} not found in {DEMO}")
+            DEMO.write_bytes(edited)
+            if new.encode() not in DEMO.read_bytes():
+                sys.exit(f"the edit did not land on disk: expected {new!r} in {DEMO}")
             ms, line = wait_marker(LOG, since)
+            if ms < 0:
+                sys.exit(f"{kind} edit: no rebuild marker within the timeout (the edit was written, see {LOG})")
             print(f"{kind:<16}: {ms:7.0f} ms   {line}")
             # put the source back and let the tool settle before the next round
             DEMO.write_bytes(original)
@@ -95,8 +110,16 @@ def main():
         proc.kill()
         proc.wait(timeout=10)
         time.sleep(0.8)
-        # the host is a child of the tool and exits with it; sweep stragglers
-        subprocess.run(["taskkill", "/F", "/IM", "preview.exe"], capture_output=True)
+        # The host is a child of the tool and exits with it; sweep the pids
+        # this session recorded instead of killing preview.exe system-wide
+        # (another window may be running its own preview).
+        try:
+            s = json.loads(SESSION.read_text("utf-8"))
+        except Exception:
+            s = {}
+        for pid in (s.get("manager"), s.get("pid")):
+            if pid:
+                subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
 
 
 if __name__ == "__main__":

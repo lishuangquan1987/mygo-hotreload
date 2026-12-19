@@ -4,18 +4,33 @@ For each view: switch via /api/view, read the fitted window from /api/stats,
 and flag views whose window is suspiciously small (smaller than one control —
 a sign the fit under-measured and content is clipped).
 
-Run: python '.tmp'/fit_survey.py
+Run: python scripts/fit_survey.py   (after scripts/view_names.py)
 """
 import json
 import subprocess
+import sys
 import time
 import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 ADDR = "http://127.0.0.1:5180"
-NAMES = json.loads((ROOT / "'.tmp'" / "view-names.json").read_text("utf-8"))
-OUT = ROOT / "'.tmp'" / "fit-survey.json"
+OUT_DIR = ROOT / ".tmp"
+NAMES_FILE = OUT_DIR / "view-names.json"
+OUT = OUT_DIR / "fit-survey.json"
+
+if not NAMES_FILE.exists():
+    names_py = Path(__file__).with_name("view_names.py")
+    print(f"no {NAMES_FILE.relative_to(ROOT)}; generating it ...")
+    r = subprocess.run([sys.executable, str(names_py)], capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f"view_names.py failed (exit {r.returncode}): {r.stderr.strip()}")
+try:
+    NAMES = json.loads(NAMES_FILE.read_text("utf-8"))
+except ValueError as e:
+    sys.exit(f"{NAMES_FILE} holds no usable JSON: {e}")
+if not NAMES:
+    sys.exit(f"{NAMES_FILE} is empty; the -list output probably found no views in the project")
 
 
 def post(path, body):

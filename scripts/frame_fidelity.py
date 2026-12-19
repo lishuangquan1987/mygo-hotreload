@@ -64,6 +64,17 @@ if __name__ == "__main__":
     for page, grp, title in wanted:
         stem = page.replace("/", "·")
         r, w = SHOTS / (stem + ".real.png"), SHOTS / (stem + ".wire.png")
-        rok = real_png(url, grp, title, r) if grp else False
+        if grp:
+            # The built-in table knows the sidebar labels; a real shot is only
+            # possible when both clicks land.
+            rok = real_png(url, grp, title, r)
+        else:
+            # CLI-arg mode: no labels known, so the real-UI shot was never
+            # attempted — report that distinctly instead of a misleading FAIL.
+            print(f"{page:36s} real=skipped (no sidebar labels; pass them via the built-in table)  ", end="")
+            rok = None
         wok = wire_png(page, w)
-        print(f"{page:36s} real={'ok' if rok else 'FAILED'}  wire={'ok' if wok else 'FAILED'}")
+        if rok is None:
+            print(f"wire={'ok' if wok else 'FAILED'}")
+        else:
+            print(f"{page:36s} real={'ok' if rok else 'FAILED'}  wire={'ok' if wok else 'FAILED'}")

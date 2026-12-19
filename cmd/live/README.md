@@ -41,7 +41,7 @@ golive.exe E:\path\to\your-mygo-app
 
 右上角下拉框就是这些函数，选一个就换，**不编译、不重启、不丢状态**（同一个进程里重建视图树，3–7ms）。
 
-选择结果写在 `mygopreview/.live/view` 里，renderer 每次 `OnReload` 时读它——这也是为什么按 `r` 换上新代码后，你还停在刚才那个界面上。
+选择结果写在 `.mygopreview/.live/view` 里，renderer 每次 `OnReload` 时读它——这也是为什么按 `r` 换上新代码后，你还停在刚才那个界面上。
 
 扫描规则和排序（分数高的在前）：
 
@@ -81,7 +81,7 @@ gopls 快，不是因为它有个更快的编译器，而是因为它的**结构
 
 - **改逻辑必须重新编译。** gopls 从不运行你的程序，只做类型检查，所以它能靠换数据来"热更新"；Go 编译成机器码，函数体没法在运行时换掉。这里能做的是把编译藏到后台、把切换压到 30ms 左右。
 - **改逻辑后包级状态会归零。** 新进程从零开始，`ui.NewSignal(0)` 就是 0。`theme.json` 这一档不丢状态（同一个进程里重建视图树），代码这一档会丢。要跨进程保状态，状态就不能住在 view 包里，得落到外部（文件、SQLite、或者 supervisor 转发的一份快照）。这和 Flutter 的 `r` 能保状态是同一件事的两面：Dart 换的是函数体，Go 换的是进程。
-- **`r` 和输入框里的字母 r 有冲突。** 页面默认把 `r` 当快捷键，所以往预览里的输入框打 `r` 之前先按 `Esc` 让它失焦（底栏有提示）。真机上也一样：快捷键和文本输入本来就要抢键。
+- **`r` 和输入框里的字母 r 有冲突。** 页面默认把 `r` 当快捷键；先按 `Esc` 会设一个闩，下一个 `r` 就打字进预览（而不是重建），再往后 `r` 又恢复成快捷键（底栏有提示）。真机上也一样：快捷键和文本输入本来就要抢键。
 
 ## 参数
 
@@ -97,7 +97,7 @@ golive [flags] [project-dir]
   -hostlib <import path>     hostlib 的 import 路径
 ```
 
-`hostlib` 在第一次运行时会被 vendor 到项目的 `mygopreview/hostlib`，之后项目自带预览运行时，源码目录可以拿走。若 exe 不在仓库里，用 `MYGO_PREVIEW_HOME` 指向 `mygo-hotreload` 的 checkout。
+`hostlib` 在第一次运行时会被 vendor 到项目的 `.mygopreview/hostlib`，wrapper 用私有的 `.mygopreview/live.mod`（项目 go.mod 的副本 + require/replace）编译——**项目自己的 go.mod / go.sum 不会被改写**，也不跑 `go mod tidy`。之后项目自带预览运行时，源码目录可以拿走。若 exe 不在仓库里，用 `MYGO_PREVIEW_HOME` 指向 `mygo-hotreload` 的 checkout。
 
 ## 项目需要满足的约定
 

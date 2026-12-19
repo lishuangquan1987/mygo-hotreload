@@ -168,6 +168,62 @@ func main() {
 	}
 }
 
+func TestTransformMainPrunesVersionedImport(t *testing.T) {
+	// gopkg.in-style paths: the import binds as `yaml` (its package clause),
+	// not as the raw path segment "yaml.v2". Usage checking must recognize
+	// "yaml." as a use, or the import is wrongly pruned and the generated
+	// main does not compile.
+	src := `package main
+
+import (
+	"log"
+
+	yaml "gopkg.in/yaml.v2"
+)
+
+func main() {
+	var data map[string]any
+	log.Print(yaml.Marshal(data))
+	mygo.App.Run()
+}
+`
+	_, _, err := transformMain([]byte(src), "main.go")
+	if err != nil {
+		t.Fatalf("transform: %v", err)
+	}
+}
+
+func TestImportIdent(t *testing.T) {
+	cases := map[string]string{
+		"gopkg.in/yaml.v2":        "yaml",
+		"gopkg.in/yaml.v3":        "yaml",
+		"github.com/go-jwt/jwt.v3": "jwt",
+		"net/url":                 "url",
+		"text/template":           "template",
+		"example.com/app/samples": "samples",
+		"mygo.dev/my.pkg":         "my.pkg", // a non-version tail stays put
+	}
+	for in, want := range cases {
+		if got := importIdent(in); got != want {
+			t.Errorf("importIdent(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestPathIdent(t *testing.T) {
+	cases := map[string]string{
+		"samples":  "samples",
+		"my-tools": "my_tools",
+		"v1.2":     "v1_2",
+		"3rdparty": "_3rdparty",
+	}
+	for in, want := range cases {
+		if got := pathIdent("root/" + in); got != want {
+			t.Errorf("pathIdent(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestSplitList(t *testing.T) {
 	got := splitList(" a, b ,,c ")
 	want := []string{"a", "b", "c"}

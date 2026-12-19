@@ -127,6 +127,10 @@ func Parse(pkgDir, viewName string, theme map[string]any) (*Result, error) {
 	}
 	// collect decls across the package (any single package in the dir)
 	var viewFn *ast.FuncDecl
+	// When viewName is empty the pick must be deterministic: collect every
+	// candidate (exported, parameterless, returning nothing, building ui.*)
+	// and sort by name instead of letting map iteration decide.
+	var candidates []*ast.FuncDecl
 	names := make([]string, 0, len(pkgs))
 	for name := range pkgs {
 		names = append(names, name)
@@ -139,9 +143,20 @@ func Parse(pkgDir, viewName string, theme map[string]any) (*Result, error) {
 				switch decl := d.(type) {
 				case *ast.FuncDecl:
 					it.funcs[decl.Name.Name] = decl
-					if decl.Recv == nil && decl.Name.IsExported() && decl.Type.Params == nil || decl.Recv == nil && decl.Name.IsExported() && decl.Type.Params.List == nil {
-						if decl.Name.Name == viewName || (viewName == "" && decl.Type.Params.List == nil && decl.Type.Results == nil && buildsUI(decl)) {
+					// decl.Type.Params can be nil (go/parser normally sets it,
+					// but guard anyway): treat a nil list as no parameters.
+					params := (*ast.FieldList)(nil)
+					if decl.Type.Params != nil {
+						params = decl.Type.Params
+					}
+					noParams := decl.Recv == nil && decl.Name.IsExported() &&
+						(params == nil || params.List == nil)
+					if noParams {
+						if decl.Name.Name == viewName {
 							viewFn = decl
+						} else if viewName == "" && params != nil && params.List == nil &&
+							decl.Type.Results == nil && buildsUI(decl) {
+							candidates = append(candidates, decl)
 						}
 					}
 				case *ast.GenDecl:
@@ -167,6 +182,13 @@ func Parse(pkgDir, viewName string, theme map[string]any) (*Result, error) {
 	// theme.json exposure: every package-level var of a struct-ish composite
 	// is re-resolved against theme keys by name-insensitive field match.
 	it.injectTheme()
+	if viewFn == nil && viewName == "" && len(candidates) > 0 {
+		// Deterministic pick: same directory in, same view out, every run.
+		sort.Slice(candidates, func(i, j int) bool {
+			return candidates[i].Name.Name < candidates[j].Name.Name
+		})
+		viewFn = candidates[0]
+	}
 	if viewFn == nil {
 		return nil, fmt.Errorf("view function %q not found in %s (candidates: %v)", viewName, pkgDir, funcNames(it.funcs))
 	}

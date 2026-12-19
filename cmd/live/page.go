@@ -107,7 +107,7 @@ kbd{background:#23232b;border:1px solid #35353f;border-bottom-width:2px;border-r
 <footer>
   <span class="hint"><kbd>r</kbd> apply build</span>
   <span class="hint"><kbd>ctrl</kbd><kbd>r</kbd> force rebuild</span>
-  <span class="hint"><kbd>esc</kbd> then <kbd>r</kbd> to type r</span>
+  <span class="hint"><kbd>esc</kbd>+<kbd>r</kbd> type r into the app</span>
   <div class="sep"></div>
   <span>build <b id="mbuild">–</b></span>
   <span>swap <b id="mswap">–</b></span>
@@ -127,6 +127,7 @@ var shot=document.getElementById('shot'), pill=document.getElementById('pill'),
     conn=document.getElementById('conn');
 
 var W=900, H=620, scale=1, dark=false, busy=false, state='boot', pending=false;
+var escArmed=false;
 var viewsel=document.getElementById('view'), viewsReady=false;
 
 function fmt(x){ return (x==null||x===0) ? '–' : (x<10? x.toFixed(1) : Math.round(x)) + 'ms'; }
@@ -213,6 +214,19 @@ shot.addEventListener('wheel', function(e){
 
 window.addEventListener('keydown', function(e){
   var m = modsof(e);
+  // esc arms a latch: the next plain r is typed into the app instead of
+  // applying a build (a text field holds the focus). Any other key disarms.
+  if (e.key==='Escape' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    escArmed = true;
+  } else {
+    escArmed = false;
+  }
+  if (escArmed && e.key==='Escape') {
+    send({kind:'keydown', key:'Escape', mods:m}); e.preventDefault(); return;
+  }
+  if (!escArmed && (e.key==='r'||e.key==='R') && !e.ctrlKey && !e.altKey && !e.metaKey && e.key.length===1) {
+    send({kind:'type', text:e.key}); e.preventDefault(); return;
+  }
   // apply: r (or ctrl/cmd+r for a forced rebuild+apply)
   if ((e.key==='r'||e.key==='R') && !e.altKey) {
     apply(); e.preventDefault(); return;

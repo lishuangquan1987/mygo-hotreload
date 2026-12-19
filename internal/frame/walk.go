@@ -79,10 +79,14 @@ type walker struct {
 	a        *analyzer
 	fset     *token.FileSet
 	visiting map[string]bool
+	// srcCache holds the bytes of source files exprText has already read:
+	// conditions and loop headers are rendered per expression, and re-reading
+	// the file from disk each time dominated walk time on large views.
+	srcCache map[string][]byte
 }
 
 func (a *analyzer) newWalker() *walker {
-	return &walker{a: a, fset: a.fset, visiting: map[string]bool{}}
+	return &walker{a: a, fset: a.fset, visiting: map[string]bool{}, srcCache: map[string][]byte{}}
 }
 
 // walkFunc renders one view function's body into nodes.
@@ -170,6 +174,42 @@ func (w *walker) stmt(s ast.Stmt, parent *Node, sc *scope) {
 	case *ast.IfStmt:
 		if st.Init != nil {
 			w.stmt(st.Init, parent, sc)
+		}
+		// `if ui.Button(c, "Save").Clicked() { … }` builds the control AND
+		// tests it: emit the control (with the guard attached), not just a
+		// cond node — otherwise the button vanishes from the wireframe.
+		if g, ok := w.guardComponent(st.Cond, sc); ok {
+			n := g
+			n.Label = w.exprText(st.Cond)
+			if js, ok := w.expr(st.Cond, sc); ok {
+				n.Cond = js // a live guard when the condition compiles
+			}
+			n.Dyn = true // a runtime-tested control is never fully static
+			then := &Node{Kind: "case", Label: "then"}
+			w.walkBlock(st.Body, then, sc)
+			n.Children = append(n.Children, then)
+			if st.Else != nil {
+				els := &Node{Kind: "case", Label: "else"}
+				if b, ok := st.Else.(*ast.BlockStmt); ok {
+					w.walkBlock(b, els, sc)
+				} else {
+					w.stmt(st.Else, els, sc)
+				}
+				n.Children = append(n.Children, els)
+			}
+			// The body is what the click does: compile the state moves it
+			// makes, the same way a builder-method handler is compiled.
+			if js, ok, partial := w.stmtsJSPartial(st.Body.List, sc); ok {
+				n.OnClick = js
+				if partial {
+					n.Attr["data-partial"] = "1"
+				}
+			} else {
+				n.Args = strings.TrimSpace(n.Args + " «onClick»")
+			}
+			parent.Children = append(parent.Children, n)
+			w.a.st.Cond++
+			return
 		}
 		n := &Node{Kind: "cond", Label: w.exprText(st.Cond)}
 		if js, ok := w.expr(st.Cond, sc); ok {
@@ -279,12 +319,6 @@ func (w *walker) chain(call *ast.CallExpr, sc *scope) (*Node, []*Node) {
 	return w.emit(cur, methods, sc)
 }
 
-// uiSkip lists native factories that produce no visual output.
-var uiSkip = map[string]bool{
-	"Local": true, "FocusedValue": true, "DragOver": true, "Drop": true,
-	"Theme": true, "Preferences": true, "Now": true, "Clipboard": true,
-}
-
 // emit builds the node for a chain rooted at cur (a factory call).
 func (w *walker) emit(cur *ast.CallExpr, methods []methodCall, sc *scope) (*Node, []*Node) {
 	pkgName, fnName, native, _ := w.resolveCall(cur, sc)
@@ -327,13 +361,25 @@ func (w *walker) returnsElement(call *ast.CallExpr, sc *scope) bool {
 	if !ok || tv.Type == nil {
 		return false // no result: a side-effect call
 	}
+	// Constructors may return a pointer to the element type
+	// (*ui.ListElement[T,K] behind ant.List): look through the pointer.
+	if pt, ok := tv.Type.(*types.Pointer); ok {
+		tv.Type = pt.Elem()
+	}
 	named, ok := tv.Type.(*types.Named)
 	if !ok {
 		return false
 	}
 	obj := named.Obj()
-	return obj != nil && obj.Pkg() != nil &&
-		obj.Pkg().Path() == sc.a.uiPath && obj.Name() == "Element"
+	if obj == nil || obj.Pkg() == nil || obj.Pkg().Path() != sc.a.uiPath {
+		return false
+	}
+	if obj.Name() == "Element" {
+		return true
+	}
+	// Instantiated generic elements (ui.ListElement[T,K] behind ui.List /
+	// ant.List) are visual too: any mygo ui type named *Element is one.
+	return strings.HasSuffix(obj.Name(), "Element")
 }
 
 // resolveCall names the called function: (pkgName, funcName, isNative, ok).
@@ -381,6 +427,50 @@ func (w *walker) localOrPh(call *ast.CallExpr, sc *scope) (*Node, []*Node) {
 	return root, nil
 }
 
+// guardComponent emits the visual component a condition is rooted at:
+// `if ui.Button(c, "Save").Clicked() { … }` both builds the button and tests
+// it, so the wireframe must render the button, not only the guard. ok is
+// false when the condition has no component root (a plain state guard, a
+// comparison, a method on a builder variable): the cond-node path applies.
+func (w *walker) guardComponent(cond ast.Expr, sc *scope) (*Node, bool) {
+	call, ok := cond.(*ast.CallExpr)
+	if !ok {
+		return nil, false
+	}
+	// Decompose the chain top-down exactly as chain() does. The last entry
+	// is the factory, the first the terminal predicate (.Clicked()/…).
+	var methods []methodCall
+	cur := call
+	for {
+		sel, ok := cur.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return nil, false
+		}
+		methods = append([]methodCall{{sel.Sel.Name, cur.Args}}, methods...)
+		x, isCall := sel.X.(*ast.CallExpr)
+		if !isCall {
+			break
+		}
+		cur = x
+	}
+	// The chain must end at a package-qualified factory (ui.Button / ant.X):
+	// `if b.Clicked()` on a builder variable has no component root here —
+	// that node was already emitted where the variable was built.
+	if len(methods) < 2 {
+		return nil, false
+	}
+	if pkgName, _, _, known := w.resolveCall(cur, sc); !known || pkgName == "" {
+		return nil, false
+	}
+	methods = methods[:len(methods)-1] // drop the terminal predicate
+	n, kids := w.emit(cur, methods, sc)
+	if n == nil {
+		return nil, false
+	}
+	n.Children = append(n.Children, kids...)
+	return n, true
+}
+
 func funcNameOf(call *ast.CallExpr) string {
 	switch f := call.Fun.(type) {
 	case *ast.Ident:
@@ -409,11 +499,27 @@ func (w *walker) exprText(e ast.Expr) string {
 	if start.Filename != end.Filename {
 		return ""
 	}
-	b, err := os.ReadFile(start.Filename)
-	if err != nil || start.Offset >= len(b) || end.Offset > len(b) {
+	b := w.fileBytes(start.Filename)
+	if b == nil || start.Offset >= len(b) || end.Offset > len(b) {
 		return ""
 	}
 	return strings.ReplaceAll(strings.TrimSpace(string(b[start.Offset:end.Offset])), "\n", " ")
+}
+
+// fileBytes reads a source file once per run and caches its bytes.
+func (w *walker) fileBytes(name string) []byte {
+	if w.srcCache == nil {
+		w.srcCache = map[string][]byte{}
+	}
+	if b, ok := w.srcCache[name]; ok {
+		return b
+	}
+	b, err := os.ReadFile(name)
+	w.srcCache[name] = b
+	if err != nil {
+		return nil
+	}
+	return b
 }
 
 func (w *walker) walkDeclBody(v *viewFunc, parent *Node) {
@@ -476,6 +582,12 @@ func (w *walker) applyMethods(n *Node, methods []methodCall, sc *scope) {
 			// and run each through the same style table the v0 methods use.
 			w.applyStyleGroup(m.args, n, sc)
 			continue
+		case "OnClick", "OnChange":
+			// The builder-method form of a handler (.OnClick(func() { … })).
+			// Same treatment as the trailing ant.OnClick(…) option: compile
+			// the body so clicking the control moves the same state.
+			w.compileHandlers(n, m.args, sc)
+			continue
 		}
 		w.a.st.StyleCalls++
 		if css, ok := styleCSS(m.sel, m.args, sc, w); ok {
@@ -485,6 +597,36 @@ func (w *walker) applyMethods(n *Node, methods []methodCall, sc *scope) {
 			w.a.st.StyleCSS++
 		} else {
 			w.a.st.StyleIgnore++ // behavior/accessibility: no visual effect
+		}
+	}
+}
+
+// compileHandlers compiles handler func literals (OnClick/OnChange args)
+// into the node's OnClick statements — shared by the builder-method form
+// (walk.go) and the trailing-option form (comp.go). Statements the compiler
+// does not understand are left out, marked data-partial; a handler with
+// nothing compilable stays honest as a «onClick» argument.
+func (w *walker) compileHandlers(n *Node, args []ast.Expr, sc *scope) {
+	for _, h := range args {
+		fn, ok := h.(*ast.FuncLit)
+		if !ok {
+			continue
+		}
+		if js, ok, partial := w.stmtsJSPartial(fn.Body.List, sc); ok {
+			if n.OnClick == "" {
+				n.OnClick = js
+			} else {
+				n.OnClick = n.OnClick + ";" + js
+			}
+			if partial {
+				// Statements were left out: the control moves the
+				// state it can, and says the rest is not reproduced.
+				n.Dyn = true
+				n.Attr["data-partial"] = "1"
+			}
+		} else {
+			n.Dyn = true
+			n.Args = strings.TrimSpace(n.Args + " «onClick»")
 		}
 	}
 }
@@ -614,5 +756,3 @@ func shortArgs(args []ast.Expr) string {
 	}
 	return b.String()
 }
-
-var _ = strings.Contains

@@ -3,9 +3,12 @@
 //   node scripts/verify-frame.mjs            # checks every interactive sample
 //   node scripts/verify-frame.mjs --list     # only list pages with live state
 //
-// Loads generated pages in headless Edge (DevTools protocol), drives real
-// clicks and typing, and asserts the page's own runtime moved the same state
-// the Go view would have moved:
+// Loads generated pages in headless Edge (DevTools protocol) and dispatches
+// synthetic DOM events (dispatchEvent for clicks, input events for typing) —
+// the delegated listeners run the same code paths a user's interaction does,
+// but the OS-level input itself is not exercised here; that is what
+// verify-browser.mjs does against the real preview host. Asserts the page's
+// own runtime moved the same state the Go view would have moved:
 //
 //   * a guard (`if *saved`) flips when its button is clicked
 //   * a counter (`*n++`) advances, and bound Sprintf text follows
@@ -88,16 +91,35 @@ async function evaluate(expr) {
   if (r.exceptionDetails) throw new Error(r.exceptionDetails.text + ' ' + JSON.stringify(r.exceptionDetails.exception));
   return r.result.value;
 }
+
+// CDP has no built-in deadline: a wedged browser (rare, but a hung GPU init
+// or a crashed renderer can do it) must fail loudly instead of hanging the
+// whole verification run.
+async function sendWithTimeout(method, params, timeoutMs = 15000) {
+  let timer;
+  const timeout = new Promise((_, rej) => {
+    timer = setTimeout(() => rej(new Error(`CDP ${method} timed out after ${timeoutMs}ms`)), timeoutMs);
+  });
+  try {
+    return await Promise.race([send(method, params), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 async function open(file) {
-  await send('Page.navigate', { url: pathToFileURL(file).href });
+  if (!file) throw new Error('open(): no page file resolved');
+  if (!existsSync(file)) throw new Error('open(): page file is empty/missing: ' + file);
+  await sendWithTimeout('Page.navigate', { url: pathToFileURL(file).href });
   for (let i = 0; i < 40; i++) {
     await sleep(100);
     if (await evaluate('document.readyState==="complete" && !!window.__frame')) return;
   }
   throw new Error('page never initialised its runtime: ' + file);
 }
-// clickAt dispatches a real mouse event at the element's centre, so the
-// page's delegated listener runs exactly as it would for a user.
+// clickAt dispatches a synthetic MouseEvent at the element's centre: the
+// page's delegated listener runs the same handler code a user's click would,
+// but no OS-level input is sent (verify-browser.mjs drives real input against
+// the live preview host).
 async function click(selector) {
   const ok = await evaluate(`(function(){var el=document.querySelector(${JSON.stringify(selector)});if(!el)return false;
     el.scrollIntoView();var r=el.getBoundingClientRect();

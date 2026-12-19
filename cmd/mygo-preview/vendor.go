@@ -92,7 +92,9 @@ func vendorHostlib(root, modfile, dst, hostPkg string) (mygoGen, string, error) 
 	if err := wireModfile(modfile, hostPkg, dst, root); err != nil {
 		return gen, "", err
 	}
-	os.WriteFile(filepath.Join(dst, "hostlib.stamp"), []byte(stamp+"\n"+string(gen)+"\n"+version+"\n"), 0o644)
+	if err := os.WriteFile(filepath.Join(dst, "hostlib.stamp"), []byte(stamp+"\n"+string(gen)+"\n"+version+"\n"), 0o644); err != nil {
+		return gen, version, err
+	}
 	return gen, version, nil
 }
 

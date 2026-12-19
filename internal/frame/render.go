@@ -67,10 +67,6 @@ func uiComp(name string) string {
 	return ""
 }
 
-func uiKnown(name string) bool { return uiComp(name) != "" }
-
-func compRegistry(comp string) []string { return nil }
-
 const siteCSS = `:root{--space:4px;--primary:#1677ff;--success:#52c41a;--warning:#faad14;--danger:#ff4d4f;
 --text:#1f1f1f;--text2:#5c5c5c;--border:#d9d9d9;--bg:#fff;--radius:6px;--fs:14px}
 *{box-sizing:border-box}
@@ -414,7 +410,7 @@ func renderNode(n *Node) string {
 		v := n.Attr["data-value"]
 		pctv := 0.0
 		fmt.Sscan(strings.TrimSuffix(v, "%"), &pctv)
-		return fmt.Sprintf(`<div class="ant-progress%s" style="%s"><div class="bar" style="width:%.0f%%"></div></div>`, dyn, htmlEsc(style), pctv*100)
+		return fmt.Sprintf(`<div class="ant-progress%s" style="%s"><div class="bar" style="width:%.0f%%"></div></div>`, dyn, htmlEsc(style), pctv)
 	case "alert":
 		return fmt.Sprintf(`<div class="ant-alert %s%s" style="%s">%s</div>`, cls, dyn, htmlEsc(style), htmlEsc(n.Text))
 	case "avatar":
@@ -450,7 +446,17 @@ func renderNode(n *Node) string {
 		if n.Args != "" {
 			label += "(" + htmlEsc(n.Args) + ")"
 		}
-		return fmt.Sprintf(`<div class="gcomp%s" style="%s"><span class="glabel">%s</span>%s</div>`, dyn, htmlEsc(style), label, inner)
+		// The generic rendering is still live when the node has compiled
+		// expressions: the text tracks its state, a handler runs, a guard
+		// shows or hides — as the bespoke renderings above do. data-text
+		// goes on the inner span only: the runtime's textContent write
+		// would otherwise wipe the label and the children.
+		text := htmlEsc(n.Text)
+		if n.TextJS != "" {
+			text = htmlEsc("«" + n.Text + "»")
+		}
+		return fmt.Sprintf(`<div class="gcomp%s" style="%s"%s><span class="glabel">%s</span><span%s>%s</span>%s</div>`,
+			dyn, htmlEsc(style), liveAttrsExcept(n, "TextJS"), label, liveAttrsOnly(n, "TextJS"), text, inner)
 	case "collapse", "steps", "tabs", "timeline":
 		if len(n.Children) == 0 {
 			return fmt.Sprintf(`<div class="ph%s" style="%s">%s · %s</div>`, dyn, htmlEsc(style), htmlEsc(n.Tag), htmlEsc(n.Args))
@@ -534,6 +540,30 @@ func liveAttrs(n *Node) string {
 	return b.String()
 }
 
+// liveAttrsExcept / liveAttrsOnly split the live attributes when a rendered
+// element carries some on the container and others on an inner element
+// (generic: data-text must sit on the text span, the rest on the wrapper).
+func liveAttrsExcept(n *Node, skip string) string {
+	saved := n.TextJS
+	if skip == "TextJS" {
+		n.TextJS = ""
+	}
+	out := liveAttrs(n)
+	n.TextJS = saved
+	return out
+}
+
+func liveAttrsOnly(n *Node, want string) string {
+	saved := &Node{Cond: n.Cond, TextJS: n.TextJS, OnClick: n.OnClick, Count: n.Count, Bind: n.Bind}
+	n.Cond, n.TextJS, n.OnClick, n.Count, n.Bind = "", "", "", "", ""
+	if want == "TextJS" {
+		n.TextJS = saved.TextJS
+	}
+	out := liveAttrs(n)
+	n.Cond, n.TextJS, n.OnClick, n.Count, n.Bind = saved.Cond, saved.TextJS, saved.OnClick, saved.Count, saved.Bind
+	return out
+}
+
 func attrStyle(m map[string]string) string {
 	if len(m) == 0 {
 		return ""
@@ -548,7 +578,8 @@ func attrStyle(m map[string]string) string {
 		if m[k] == "" || m[k] == "0px" {
 			continue // dynamic args that resolved to nothing
 		}
-		if k == "title" || strings.HasPrefix(k, "data-") {
+		if k == "title" || k == "placeholder" || k == "disabled" || k == "readonly" ||
+			strings.HasPrefix(k, "data-") {
 			continue // element attributes, not CSS declarations
 		}
 		fmt.Fprintf(&b, "%s:%s;", k, m[k])

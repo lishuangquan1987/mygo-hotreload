@@ -30,36 +30,16 @@ import (
 // growing the log without bound.
 const navLogCap = 24
 
-// pushNavLog writes the log to the state file's neighbour, where the tool
-// picks it up after it has stopped this host. The tool, not the host, replays
-// it: the new host starts, the tool clicks through its HTTP API, and the log
-// file is consumed exactly once — the same ownership rule as the state file.
-//
-// The file also carries the name of the view the designer switched to via
-// /api/view (editor cursor navigation): replaying it by *name* is exact,
-// while the label log is the best-effort path for views the app shows through
-// its own navigation.
+// navState is the file NavFile holds: the labels the host navigated by, plus
+// the name of the view the designer switched to via /api/view (editor cursor
+// navigation) — replaying that by *name* is exact, while the label log is the
+// best-effort path for views the app shows through its own navigation. The
+// tool fetches the log over HTTP and writes the file before it stops this
+// host; the new host consumes it exactly once, the same ownership rule as
+// the state file.
 type navState struct {
 	Labels []string `json:"labels"`
 	View   string   `json:"view"`
-}
-
-func pushNavLog(path string, st navState) {
-	if path == "" || (len(st.Labels) == 0 && st.View == "") {
-		return
-	}
-	if len(st.Labels) > navLogCap {
-		st.Labels = st.Labels[len(st.Labels)-navLogCap:]
-	}
-	b, err := json.Marshal(st)
-	if err != nil {
-		return
-	}
-	tmp := path + ".navtmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
-		return
-	}
-	_ = os.Rename(tmp, path)
 }
 
 // popNavLog reads and removes a log the previous host left. Missing or empty
@@ -103,7 +83,9 @@ func (hp *host) replayNav(labels []string) int {
 			applied++
 			continue
 		}
-		if _, _, ok := hp.clickText(label); !ok {
+		// clickTextLocked, not clickText: the caller holds the lock, and
+		// re-locking a non-reentrant mutex here would deadlock the host.
+		if _, _, ok := hp.clickTextLocked(label); !ok {
 			continue // renamed or unreachable: skip, keep the rest
 		}
 		applied++

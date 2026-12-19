@@ -222,7 +222,10 @@ func htmlTexts(file string) []string {
 		texts = append(texts, t)
 	}
 	for _, m := range phRe.FindAllStringSubmatch(s, -1) {
-		texts = append(texts, m[1])
+		// Same unescape the text path applies: the wireframe HTML-escapes
+		// placeholder values (& → &amp;), so comparing against the real
+		// engine's raw text needs them decoded back.
+		texts = append(texts, strings.TrimSpace(htmlUnescape(m[1])))
 	}
 	return texts
 }

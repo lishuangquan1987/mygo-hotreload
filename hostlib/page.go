@@ -1,11 +1,16 @@
 package hostlib
 
+import "html"
+
 // pageHTML is the preview UI served at /. It draws raw RGBA frames into a
 // canvas and forwards pointer, wheel and keyboard input to the host, so the
 // previewed app behaves as it does in a real window: hover highlights, scrolls
 // drag, buttons press. Nothing is simulated in the page itself — the pixels
 // and the reactions both come from the app.
 func pageHTML(title string) string {
+	// The title lands in the HTML head and the header text: escape it, a
+	// project name may carry <, & or quotes.
+	title = html.EscapeString(title)
 	return `<!doctype html>
 <html lang="zh"><head><meta charset="utf-8"><title>` + title + `</title>
 <style>
@@ -218,6 +223,7 @@ cvs.addEventListener('pointerdown', function (e) {
   e.preventDefault();
 });
 cvs.addEventListener('pointerup', function (e) {
+  if (e.button !== 0) return;
   var p = pos(e);
   send({kind: 'pressup', x: p.x, y: p.y, mods: modsof(e)});
   e.preventDefault();
@@ -236,7 +242,10 @@ cvs.addEventListener('pointerleave', function () {
 });
 cvs.addEventListener('wheel', function (e) {
   var p = pos(e);
-  send({kind: 'scroll', x: p.x, y: p.y, dx: e.deltaX, dy: e.deltaY});
+  // Firefox hands wheel deltas in lines (deltaMode 1), not pixels: one line
+  // is about 40 px, the value Chrome reports directly.
+  var k = e.deltaMode === 1 ? 40 : 1;
+  send({kind: 'scroll', x: p.x, y: p.y, dx: e.deltaX * k, dy: e.deltaY * k});
   e.preventDefault();
 }, {passive: false});
 
@@ -260,7 +269,10 @@ window.addEventListener('keydown', function (e) {
 });
 window.addEventListener('keyup', function (e) {
   if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) return;
-  if (NAMED.indexOf(e.key) >= 0 || e.key.length === 1) send({kind: 'keyup', key: e.key, mods: modsof(e)});
+  // The chord's release must match its press: a Ctrl+A press goes out as
+  // "A" (see keydown), so the release of the same chord is upper-cased too.
+  if (NAMED.indexOf(e.key) >= 0) send({kind: 'keyup', key: e.key, mods: modsof(e)});
+  else if (e.key.length === 1) send({kind: 'keyup', key: e.key.toUpperCase(), mods: modsof(e)});
 });
 
 // ---- toolbar ---------------------------------------------------------------

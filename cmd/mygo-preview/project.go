@@ -173,7 +173,7 @@ func collectCrossViews(root, modPath, selfDir string) []crossView {
 		if len(funcs) == 0 {
 			return nil
 		}
-		alias := filepath.Base(path)
+		alias := pathIdent(path)
 		if seenPkg[alias] {
 			return nil // two packages with the same directory stem: skip the twin
 		}
@@ -191,6 +191,36 @@ func collectCrossViews(root, modPath, selfDir string) []crossView {
 		return nil
 	})
 	return out
+}
+
+// pathIdent turns a package directory's base name into a valid Go identifier
+// for use as an import alias and registry key (crossView.Alias/Name/Ident).
+// Directory stems like my-tools, v1.2 or 3rdparty are not identifiers; every
+// use of the alias (import line, "alias.Func" qualified reference, /api/view
+// key) must agree, so one sanitised name is used everywhere.
+func pathIdent(dir string) string {
+	base := filepath.Base(dir)
+	var b strings.Builder
+	for i, r := range base {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z':
+			b.WriteRune(r)
+		case r == '_':
+			b.WriteRune(r)
+		case r >= '0' && r <= '9':
+			if i == 0 {
+				b.WriteByte('_') // a leading digit is not an identifier either
+			}
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_') // '-', '.', unicode, … collapse to underscores
+		}
+	}
+	name := b.String()
+	if name == "" || name == "_" {
+		name = "pkg"
+	}
+	return name
 }
 
 // String renders the view for logs.

@@ -50,6 +50,8 @@ func findViews(cfg *config) (*viewSet, error) {
 		}
 		switch d.Name() {
 		case "mygopreview", ".git", "node_modules", "vendor", "testdata":
+			// "mygopreview" keeps skipping legacy output from older runs;
+			// dot-prefixed dirs are already skipped below.
 			return filepath.SkipDir
 		}
 		pkgName, hasMain := packageInfo(path)
@@ -102,10 +104,11 @@ func findViews(cfg *config) (*viewSet, error) {
 	}
 
 	vs := &viewSet{dir: chosen}
+	seen := map[string]bool{}
 	if cfg.view != "" {
 		vs.names = append(vs.names, cfg.view) // the one you asked for comes first
+		seen[cfg.view] = true
 	}
-	seen := map[string]bool{}
 	for _, c := range cands {
 		if c.dir != chosen {
 			continue
@@ -296,7 +299,10 @@ func main() {
 }
 
 func generateWrapper(cfg *config, pkg string, names []string) error {
-	dir := filepath.Join(cfg.dir, "mygopreview")
+	// Everything golive writes lives under .mygopreview/ (dot-prefixed, so
+	// the go tool ignores it and the target project's files stay untouched —
+	// the same standard cmd/mygo-preview holds).
+	dir := filepath.Join(cfg.dir, ".mygopreview")
 	if err := os.MkdirAll(filepath.Join(dir, ".live"), 0o755); err != nil {
 		return err
 	}
@@ -308,48 +314,64 @@ func generateWrapper(cfg *config, pkg string, names []string) error {
 	return os.WriteFile(p, src, 0o644)
 }
 
-// wireHostlib makes hostlib resolvable from the project: a replace directive
-// to a local checkout when one is around, else a vendored copy under
-// mygopreview/hostlib so a compiled exe needs nothing else.
+// wireHostlib makes hostlib resolvable from the project WITHOUT touching the
+// project's go.mod or running go mod tidy: the wrapper builds with a private
+// modfile (.mygopreview/live.mod) that is the project's go.mod plus a
+// require+replace of the vendored hostlib — the same -modfile trick
+// cmd/mygo-preview uses. The vendored copy lives under .mygopreview/hostlib.
 func wireHostlib(cfg *config) error {
-	gomod := filepath.Join(cfg.dir, "go.mod")
-	b, _ := os.ReadFile(gomod)
+	dst := filepath.Join(cfg.dir, ".mygopreview", "hostlib")
+	if !hostlibVendored(dst) {
+		src := hostlibSourceDir()
+		if src == "" {
+			return fmt.Errorf("hostlib source not found: set MYGO_PREVIEW_HOME to the mygo-hotreload checkout")
+		}
+		if err := os.MkdirAll(dst, 0o755); err != nil {
+			return err
+		}
+		for _, f := range goFiles(src) {
+			data, err := os.ReadFile(f)
+			if err != nil {
+				return err
+			}
+			if err := os.WriteFile(filepath.Join(dst, filepath.Base(f)), data, 0o644); err != nil {
+				return err
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dst, "go.mod"), []byte("module "+cfg.hostPkg+"\n\ngo 1.27\n"), 0o644); err != nil {
+			return err
+		}
+		fmt.Println("  hostlib vendored to .mygopreview/hostlib")
+	}
+
+	// The private modfile: the project's go.mod content plus our require and
+	// replace, rewritten every run so it tracks the project's own go.mod.
+	b, err := os.ReadFile(filepath.Join(cfg.dir, "go.mod"))
+	if err != nil {
+		return err
+	}
 	text := string(b)
-	replaceLine := "replace " + cfg.hostPkg + " => ./mygopreview/hostlib"
-	dst := filepath.Join(cfg.dir, "mygopreview", "hostlib")
-	if strings.Contains(text, replaceLine) && hostlibVendored(dst) {
-		return nil
+	rel, err := filepath.Rel(cfg.dir, dst)
+	if err != nil {
+		rel = dst
 	}
-	src := hostlibSourceDir()
-	if src == "" {
-		return fmt.Errorf("hostlib source not found: set MYGO_PREVIEW_HOME to the mygo-hotreload checkout")
-	}
-	if err := os.MkdirAll(dst, 0o755); err != nil {
-		return err
-	}
-	for _, f := range goFiles(src) {
-		data, err := os.ReadFile(f)
-		if err != nil {
-			return err
-		}
-		if err := os.WriteFile(filepath.Join(dst, filepath.Base(f)), data, 0o644); err != nil {
-			return err
-		}
-	}
-	if err := os.WriteFile(filepath.Join(dst, "go.mod"), []byte("module "+cfg.hostPkg+"\n\ngo 1.27\n"), 0o644); err != nil {
-		return err
+	rel = "./" + filepath.ToSlash(rel)
+	requireLine := "require " + cfg.hostPkg + " v0.0.0"
+	replaceLine := "replace " + cfg.hostPkg + " => " + rel
+	if !strings.Contains(text, requireLine) {
+		text += "\n" + requireLine + "\n"
 	}
 	if !strings.Contains(text, replaceLine) {
+		// Drop a stale replace (e.g. a different checkout) before adding ours.
+		re := regexp.MustCompile(`(?m)^replace\s+` + regexp.QuoteMeta(cfg.hostPkg) + `\s+=>.*$`)
+		text = re.ReplaceAllString(text, "")
 		text += "\n" + replaceLine + "\n"
 	}
-	if err := os.WriteFile(gomod, []byte(text), 0o644); err != nil {
-		return err
+	modfile := filepath.Join(cfg.dir, ".mygopreview", "live.mod")
+	if old, err := os.ReadFile(modfile); err == nil && string(old) == text {
+		return nil
 	}
-	if out, err := goCmd(cfg.dir, "mod", "tidy"); err != nil {
-		return fmt.Errorf("go mod tidy: %v\n%s", err, out)
-	}
-	fmt.Println("  hostlib vendored to mygopreview/hostlib")
-	return nil
+	return os.WriteFile(modfile, []byte(text), 0o644)
 }
 
 func hostlibVendored(dst string) bool {

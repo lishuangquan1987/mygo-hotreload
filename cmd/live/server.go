@@ -51,7 +51,8 @@ type server struct {
 
 	mu         sync.Mutex
 	cur        *backend
-	state      string // boot | building | ready | applying | failed | idle
+	starting   *backend // the renderer currently being started by apply()
+	state      string   // boot | building | ready | applying | failed | idle
 	errText    string
 	gen        int
 	applied    int
@@ -88,7 +89,7 @@ func newServer(cfg *config, views []string) *server {
 	return &server{
 		cfg: cfg, state: "boot", auto: cfg.auto, subs: map[chan []byte]struct{}{},
 		themePath: theme, views: views, curView: cfg.view,
-		viewFile: filepath.Join(cfg.dir, "mygopreview", ".live", "view"),
+		viewFile: filepath.Join(cfg.dir, ".mygopreview", ".live", "view"),
 	}
 }
 
@@ -196,12 +197,20 @@ func (s *server) runBuilds(gen int) {
 		s.buildMs = d
 		if err != nil {
 			s.building = false
-			s.dirty = false
+			// dirty stays as it is: an edit that landed during the failing
+			// build must not be swallowed, or the fix for the error would
+			// sit uncompiled until yet another save.
 			s.errText = tidyGoError(out, s.cfg.dir)
 			msg := s.errText
+			stillDirty := s.dirty
 			s.mu.Unlock()
 			s.setState("failed", msg)
 			log.Printf("build failed in %v (last good renderer still serving)", d.Round(time.Millisecond))
+			if stillDirty {
+				// Edits arrived during the failing build: start a fresh build
+				// instead of leaving dirty set with nothing in flight.
+				go s.kick()
+			}
 			return
 		}
 		s.errText = ""
@@ -232,13 +241,20 @@ func (s *server) runBuilds(gen int) {
 }
 
 func (s *server) compile(gen int) (string, string, error) {
-	dir := filepath.Join(s.cfg.dir, "mygopreview", ".live")
+	dir := filepath.Join(s.cfg.dir, ".mygopreview", ".live")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", "", err
 	}
 	exe := filepath.Join(dir, fmt.Sprintf("app-%d%s", gen, exeName()))
-	cmd := exec.Command("go", "build", "-trimpath", "-buildvcs=false",
-		"-ldflags", "-s -w", "-o", exe, "./mygopreview")
+	// -modfile: the wrapper builds against the private modfile (the project's
+	// go.mod plus the vendored hostlib), so the project's own go.mod is never
+	// edited and no go mod tidy runs. -mod=mod lets the build resolve the
+	// replaced hostlib and record go.sum entries into the private sum file
+	// (live.sum) instead of failing on missing entries; the project's own
+	// go.mod/go.sum stay untouched.
+	cmd := exec.Command("go", "build", "-mod=mod", "-trimpath", "-buildvcs=false",
+		"-modfile="+filepath.Join(s.cfg.dir, ".mygopreview", "live.mod"),
+		"-ldflags", "-s -w", "-o", exe, "./.mygopreview")
 	cmd.Dir = s.cfg.dir
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -275,7 +291,17 @@ func (s *server) apply() {
 
 	s.setState("applying", "")
 	t0 := time.Now()
-	nb, err := s.startBackend(exe, gen)
+	// startBackend registers the backend under s.mu as soon as the process
+	// starts, so a quit that arrives mid-start can stop it (shutdown stops
+	// s.starting); apply clears the registration afterwards.
+	nb, err := s.startBackend(exe, gen, func(b *backend) {
+		s.mu.Lock()
+		s.starting = b
+		s.mu.Unlock()
+	})
+	s.mu.Lock()
+	s.starting = nil
+	s.mu.Unlock()
 	if err != nil {
 		// keep the build pending: the next r retries the same binary
 		// instead of forcing another compile
@@ -303,7 +329,9 @@ func (s *server) apply() {
 	s.broadcast(map[string]any{"t": "swap", "gen": gen, "ms": ms})
 }
 
-func (s *server) startBackend(exe string, gen int) (*backend, error) {
+// register is called with the backend as soon as its process has started, so
+// a shutdown racing a start can still stop the freshly spawned renderer.
+func (s *server) startBackend(exe string, gen int, register func(*backend)) (*backend, error) {
 	port, err := freePort()
 	if err != nil {
 		return nil, err
@@ -315,6 +343,8 @@ func (s *server) startBackend(exe string, gen int) (*backend, error) {
 	if logf != nil {
 		fmt.Fprintf(logf, "--- gen %d %s ---\n", gen, time.Now().Format(time.RFC3339))
 	}
+	// logf is closed on every path out of here: a leaked handle keeps the file
+	// locked on Windows and grows the process's open-file count.
 
 	s.writeView()
 	s.mu.Lock()
@@ -332,13 +362,26 @@ func (s *server) startBackend(exe string, gen int) (*backend, error) {
 		cmd.Stdout = logf
 		cmd.Stderr = logf
 	}
-	if err := cmd.Start(); err != nil {
+	// fail kills a started renderer (if any) and closes the log on the way out.
+	fail := func(err error) (*backend, error) {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		if logf != nil {
+			logf.Close()
+		}
 		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return fail(err)
+	}
+	if register != nil {
+		register(&backend{addr: addr, cmd: cmd, gen: gen})
 	}
 	if err := waitReady(addr, 4*time.Second); err != nil {
 		_ = cmd.Process.Kill()
 		_, _ = cmd.Process.Wait()
-		return nil, err
+		return fail(err)
 	}
 	// A fresh process starts from the view's package-level defaults: the
 	// reload hook has not run yet, so external data (theme.json, content
@@ -396,7 +439,7 @@ func freePort() (int, error) {
 
 // cleanup deletes renderer binaries that are neither current nor pending.
 func (s *server) cleanup(gen int) {
-	dir := filepath.Join(s.cfg.dir, "mygopreview", ".live")
+	dir := filepath.Join(s.cfg.dir, ".mygopreview", ".live")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
@@ -462,8 +505,13 @@ func (s *server) onThemeChange() {
 }
 
 // handleView switches the previewed screen. It writes the selection where the
-// renderer can see it and rebuilds the tree; nothing is compiled.
+// renderer can see it and rebuilds the tree; nothing is compiled. The
+// documented contract (docs/ide-integration.md §11) is POST.
 func (s *server) handleView(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
 	name := r.URL.Query().Get("name")
 	s.mu.Lock()
 	ok := false
@@ -562,13 +610,29 @@ func (s *server) handleAuto(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleQuit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		// A stray GET must not kill the session: only the documented POST quits.
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
 	io.WriteString(w, "bye")
 	go func() { time.Sleep(50 * time.Millisecond); s.shutdown() }()
 }
 
 func (s *server) shutdown() {
+	// Best effort: a renderer may be mid-start (apply in flight) while we are
+	// told to quit (e.g. q pressed during a swap). Stop whatever is tracked
+	// before os.Exit, or the just-started process would survive as an orphan
+	// holding its port.
+	s.mu.Lock()
+	starting := s.starting
+	s.starting = nil
+	s.mu.Unlock()
 	if b := s.current(); b != nil {
 		b.stop()
+	}
+	if starting != nil && starting != s.current() {
+		starting.stop()
 	}
 	s.mu.Lock()
 	wt := s.w

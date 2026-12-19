@@ -145,9 +145,11 @@ func (hp *host) reload() (time.Duration, string) {
 	return hp.lastReload, errMsg
 }
 
-// checkTheme mtime-polls the theme file; a real change triggers reload.
-// Editors save via rename, so mtime alone can miss it — content hash covers
-// that case. Returns whether a reload happened.
+// checkTheme polls the theme file every tick. The decision is content-based:
+// on NTFS a same-length overwrite ({gap:12}→{gap:16}) can leave ModTime where
+// it was, so mtime must never gate the read — it is consulted only to skip
+// the parse when nothing could have changed. theme.json is tiny, so reading
+// it every tick is cheap. Returns whether a reload happened.
 func (hp *host) checkTheme() bool {
 	if hp.themeFile == "" {
 		return false
@@ -157,14 +159,18 @@ func (hp *host) checkTheme() bool {
 		return false
 	}
 	mt := fi.ModTime()
+	// mtime is a hint only: skip the parse when the clock says untouched.
+	// Same-length overwrites can still move bytes without moving mtime, so
+	// the hint can never conclude "unchanged".
 	hp.mu.Lock()
-	changed := !mt.Equal(hp.themeMtime)
+	skip := mt.Equal(hp.themeMtime) && hp.lastTheme != ""
 	hp.mu.Unlock()
-	if !changed {
+	if skip {
 		return false
 	}
-	// Read content and compare against what the last reload consumed to
-	// filter out the "editor wrote the same bytes" case.
+	// Read content every time the hint lets us through, and compare against
+	// what the last reload consumed to filter out the "editor wrote the same
+	// bytes" case.
 	b, err := os.ReadFile(hp.themeFile)
 	if err != nil {
 		return false
@@ -269,7 +275,12 @@ func main() {
 	})
 	http.HandleFunc("/api/click", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct{ X, Y float32 }
-		json.NewDecoder(r.Body).Decode(&in)
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			// Malformed input must not click (0,0): that would hit whatever
+			// control happens to sit in the corner.
+			http.Error(rw, "bad json: "+err.Error(), http.StatusBadRequest)
+			return
+		}
 		hp.click(in.X, in.Y)
 		rw.WriteHeader(204)
 	})

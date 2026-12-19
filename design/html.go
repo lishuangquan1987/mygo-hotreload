@@ -54,14 +54,14 @@ func htmlNode(b *strings.Builder, n *Node) {
 			css = append(css, "justify-content:"+justifyCSS(st.Justify))
 		}
 		if st.Bg != "" && st.Bg != "#00000000" {
-			css = append(css, "background:"+st.Bg)
+			css = append(css, "background:"+esc(st.Bg))
 		}
 		if st.Radius > 0 {
 			css = append(css, fmt.Sprintf("border-radius:%vpx", st.Radius))
 		}
 		if st.BorderSet {
 			css = append(css, fmt.Sprintf("border-style:solid;border-color:%s;border-width:%vpx %vpx %vpx %vpx",
-				colorOr(st.BorderC, "#e5e5ea"), st.BorderT, st.BorderR, st.BorderB, st.BorderL))
+				esc(colorOr(st.BorderC, "#e5e5ea")), st.BorderT, st.BorderR, st.BorderB, st.BorderL))
 		}
 	}
 	switch n.Kind {
@@ -72,7 +72,7 @@ func htmlNode(b *strings.Builder, n *Node) {
 				css = append(css, fmt.Sprintf("font-size:%vpx", st.FontSize))
 			}
 			if st.TextColor != "" {
-				css = append(css, "color:"+st.TextColor)
+				css = append(css, "color:"+esc(st.TextColor))
 			}
 			if st.Weight != "" {
 				css = append(css, "font-weight:"+weightCSS(st.Weight))
@@ -98,10 +98,10 @@ func htmlNode(b *strings.Builder, n *Node) {
 				css = append(css, fmt.Sprintf("font-size:%vpx", st.FontSize))
 			}
 			if st.TextColor != "" {
-				css = append(css, "color:"+st.TextColor)
+				css = append(css, "color:"+esc(st.TextColor))
 			}
 			if st.Bg != "" && st.Bg != "#00000000" {
-				css = append(css, "background:"+st.Bg)
+				css = append(css, "background:"+esc(st.Bg))
 			}
 			if st.Align == "start" {
 				css = append(css, "justify-content:flex-start;text-align:left")

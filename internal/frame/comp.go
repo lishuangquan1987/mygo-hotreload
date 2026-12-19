@@ -64,6 +64,14 @@ func buildComponent(n *Node, args []ast.Expr, sc *scope, w *walker) {
 		n.Comp = "button"
 	case "input":
 		n.Comp = "input"
+		// Native TextInput binds its cell: v0 passes the *string (a name or
+		// &a.name), v1 passes the Signal (a.name / name). Either way the
+		// page writes typed text straight into that cell.
+		if len(args) >= 1 {
+			if js, ok := w.bindTarget(args[0], sc); ok {
+				n.Bind = js
+			}
+		}
 	case "tag":
 		if len(args) >= 1 {
 			setText(n, args[0], sc, w)
@@ -305,27 +313,9 @@ func applyAnt(n *Node, tag string, args []ast.Expr, sc *scope, w *walker) {
 		}
 		if sel.Sel.Name == "OnClick" || sel.Sel.Name == "OnChange" {
 			// The handler is behaviour the page can run: compile its body so
-			// clicking the control moves the same state the Go code would.
-			for _, h := range call.Args {
-				if fn, ok := h.(*ast.FuncLit); ok {
-					if js, ok, partial := w.stmtsJSPartial(fn.Body.List, sc); ok {
-						if n.OnClick == "" {
-							n.OnClick = js
-						} else {
-							n.OnClick = n.OnClick + ";" + js
-						}
-						if partial {
-							// Statements were left out: the control moves the
-							// state it can, and says the rest is not reproduced.
-							n.Dyn = true
-							n.Attr["data-partial"] = "1"
-						}
-					} else {
-						n.Dyn = true
-						n.Args = strings.TrimSpace(n.Args + " «onClick»")
-					}
-				}
-			}
+			// clicking the control moves the same state the Go code would
+			// (same helper the v1 builder-method form uses).
+			w.compileHandlers(n, call.Args, sc)
 			continue
 		}
 		applyOption(n, call, sc, w)

@@ -3,7 +3,8 @@
 1. start the preview
 2. click a sidebar label (recorded into the host's nav log)
 3. edit a string literal (length-changing, so a recompile happens)
-4. after the rebuild, check the tool fetched the log and the new host replayed it
+4. after the rebuild, assert the new host actually returned to the original
+   view (via /api/stats), with the tool's navlog/replay log lines as diagnostics
 """
 import json, os, subprocess, sys, time, urllib.parse, urllib.request
 from pathlib import Path
@@ -16,10 +17,24 @@ SESSION = PROJECT / ".mygopreview" / "session.json"
 NAV = PROJECT / ".mygopreview" / "nav.json"
 LOG = ROOT / ".tmp" / "navtest.log"
 ERR = ROOT / ".tmp" / "navtest.err"
+OUT = ROOT / ".tmp"
+OUT.mkdir(parents=True, exist_ok=True)
 
 def api(url, path, method="GET", timeout=60):
     req = urllib.request.Request(url + path, method=method)
     return json.loads(urllib.request.urlopen(req, timeout=timeout).read())
+
+
+def kill_session():
+    # Kill by pid (manager=tool, pid=host) instead of `taskkill /IM preview.exe`,
+    # which would take down every preview on the machine.
+    try:
+        s = json.loads(SESSION.read_text("utf-8"))
+    except Exception:
+        s = {}
+    for pid in (s.get("manager"), s.get("pid")):
+        if pid:
+            subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
 
 def main():
     LOG.write_text("", encoding="utf-8"); ERR.write_text("", encoding="utf-8")
@@ -49,6 +64,8 @@ def main():
         nav = api(url, "/api/navlog")
         print("host navlog:", nav["labels"])
         assert nav["labels"], "host did not record the click"
+        before_view = api(url, "/api/stats").get("view", "")
+        print("view before the edit:", repr(before_view))
         # 2. edit (length-changing): forces a recompile
         orig = DEMO.read_bytes()
         a = 'ant.Button("保存", ant.Primary()'.encode()
@@ -57,14 +74,21 @@ def main():
         DEMO.write_bytes(orig.replace(a, b))
         assert b in DEMO.read_bytes(), "edit did not land on disk"
         print("edit landed on disk; waiting for the rebuild")
+        # Since-edit counter (like bench_reload): markers printed before the
+        # edit (the cold build) must not count toward the rebuild, or an
+        # earlier stray rebuild would satisfy the check instantly.
+        since = sum(1 for l in LOG.read_text("utf-8", errors="replace").splitlines()
+                    if "重建完成" in l)
         t2 = time.time()
         rebuilt = False
+        lines = []
         while time.time() - t2 < 60:
             lines = LOG.read_text("utf-8", errors="replace").splitlines()
-            if sum(1 for l in lines if "重建完成" in l) >= 2:
+            if sum(1 for l in lines if "重建完成" in l) > since:
                 rebuilt = True; break
             time.sleep(0.2)
         print("rebuild #2 completed:", rebuilt)
+        assert rebuilt, "no second rebuild marker within 60s after the edit"
         for l in lines[-6:]:
             if any(k in l for k in ("重建", "视图已", "navlog", "就地")):
                 print("  log:", l.strip())
@@ -77,12 +101,28 @@ def main():
             if "nav" in l.lower() and "replay" in l.lower(): print("  ", l.strip())
         navfile = NAV.exists()
         print("nav.json still present (should be consumed):", navfile)
+        # The point of the whole test: the new host is back on the view the
+        # click navigated to. /api/stats.view is the exact path (named-view
+        # restore); the label replay logs "back on the view you were editing".
+        after = api(url, "/api/stats")
+        after_view = after.get("view", "")
+        print("view after the rebuild:", repr(after_view))
+        if before_view:
+            assert after_view == before_view, (
+                f"rebuild lost the view: was {before_view!r}, now {after_view!r}")
+        else:
+            # The home view has no named view to compare against: require the
+            # replay evidence from the logs instead.
+            log_text = "\n".join(lines)
+            assert "replay" in log_text.lower() or "navlog" in log_text.lower(), (
+                "no named view to compare and no navlog/replay evidence in the logs")
+            print("label-replay path: replay evidence present in the logs")
         # 3. restore
         DEMO.write_bytes(orig)
         time.sleep(1)
     finally:
         proc.kill(); proc.wait(timeout=10); time.sleep(0.8)
-        subprocess.run(["taskkill", "/F", "/IM", "preview.exe"], capture_output=True)
+        kill_session()
 
 if __name__ == "__main__":
     main()

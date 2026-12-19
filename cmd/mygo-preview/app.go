@@ -54,10 +54,14 @@ type gen struct {
 	content map[string][]byte
 	wake    chan struct{}
 	// child is the running preview host and parentEnd the write end of its
-	// stdin pipe: closing it tells the host the tool is gone. Guarded because
-	// a signal handler may stop them while the supervisor rebuilds.
+	// stdin pipe: closing it tells the host the tool is gone. childGone is
+	// closed by the reaper — the single cmd.Wait caller — once the process is
+	// collected; liveness is checked against it instead of racing on
+	// cmd.ProcessState underneath the Wait. Guarded because a signal handler
+	// may stop the child while the supervisor rebuilds.
 	mu        sync.Mutex
 	child     *exec.Cmd
+	childGone chan struct{}
 	parentEnd *os.File
 }
 
@@ -542,30 +546,50 @@ func (g *gen) supervise(cfg *config) error {
 		}
 	}()
 	first := true
+	// retrySetup skips one round of waiting: after a setup failure we give the
+	// editor a settle window and try again before going back to sleep.
+	retrySetup := false
 	for {
-		if !first {
+		if !first && !retrySetup {
 			if watcher != nil {
-				waitWorkEvents(cfg.root, g.tag, g.childNow(), g.wake, watcher.changed)
+				waitWorkEvents(cfg.root, g.tag, g.wake, watcher.changed)
 			} else {
-				waitWork(cfg.root, g.tag, cfg.interval, g.childNow(), g.wake)
+				waitWork(cfg.root, g.tag, cfg.interval, g.wake)
 			}
 		}
+		retrySetup = false
 		// Regenerate the entry and overlay every round: main.go may have
 		// changed shape, and the modfile must track the project's go.mod.
 		prep := time.Now()
 		if err := g.setup(cfg, g.proj); err != nil {
-			return err
+			if first {
+				return err // nothing is serving yet: a startup failure is fatal
+			}
+			// A broken save (a transient syntax error in main.go, say) must
+			// not kill the tool: the reload contract says the last good build
+			// keeps serving and the error shows up as a banner. The previous
+			// overlay, entry and modfile are all still on disk, so the running
+			// host keeps its build. One quick retry covers a file still being
+			// written; after that, wait for the next save.
+			fmt.Printf("%s  setup failed (last good build keeps serving):\n%s\n", g.tag, indent(clip(err.Error(), 1200)))
+			pushBuildErr(cfg.baseURL(), clip(err.Error(), 4000))
+			time.Sleep(cfg.interval)
+			retrySetup = true
+			continue
 		}
 		prepCost := time.Since(prep)
 
-		alive := g.childNow() != nil && g.childNow().ProcessState == nil
+		alive := g.hostAlive()
 		if !first && alive && !g.sourcesChanged() {
 			// Asked to refresh, but no Go file changed: rebuild the view tree
 			// inside the running host. Milliseconds, and state survives.
 			if d, err := reloadHost(cfg); err == nil {
 				fmt.Printf("%s  视图已重建 %v（源码未变，未重新编译）\n", g.tag, d.Round(time.Millisecond))
+				continue
+			} else if os.Getenv("MYGO_PREVIEW_VERBOSE") != "" {
+				fmt.Printf("%s  原地重建失败，改走重编译：%v\n", g.tag, err)
 			}
-			continue
+			// fall through to the recompile path below
 		}
 
 		// A changed string literal of the same length is written straight into
@@ -634,7 +658,7 @@ func (g *gen) supervise(cfg *config) error {
 		if pipeErr == nil {
 			stdinR.Close() // the child holds its own copy
 		}
-		g.setChild(cmd, stdinW)
+		gone := g.setChild(cmd, stdinW)
 		g.rememberSources()
 		// Reap the host in the background: without a Wait(), ProcessState
 		// stays nil forever and the supervisor's host-exited check never
@@ -642,17 +666,21 @@ func (g *gen) supervise(cfg *config) error {
 		// the browser hammered it with SYN_SENT. The wake channel is the
 		// same one the page's rebuild button uses, so the supervisor treats
 		// the death as work and rebuilds.
-		go func() {
+		//
+		// This goroutine owns cmd.Wait: nothing else may call it, and nothing
+		// may read cmd.ProcessState while it runs.
+		go func(cmd *exec.Cmd, gone chan struct{}) {
 			cmd.Wait()
+			close(gone)
 			select {
 			case g.wake <- struct{}{}:
 			default:
 			}
-		}()
+		}(cmd, gone)
 		if first {
 			first = false
 			if u := waitSession(g.session, 20*time.Second); u != "" {
-				cfg.url = u
+				cfg.setURL(u)
 				// Reuse the port the OS handed out, so a rebuild does not move
 				// the page the browser (or an editor webview) already shows.
 				cfg.addr = strings.TrimSuffix(strings.TrimPrefix(u, "http://"), "/")
@@ -661,11 +689,11 @@ func (g *gen) supervise(cfg *config) error {
 					fmt.Printf("  改动即生效；关闭这个窗口（Ctrl+C）预览就停止。\n\n")
 				}
 			} else {
-				cfg.url = cfg.baseURL()
-				fmt.Printf("\n  %s预览地址  %s  (未收到宿主的会话文件)\n\n", g.tag, cfg.url)
+				cfg.setURL(cfg.baseURL())
+				fmt.Printf("\n  %s预览地址  %s  (未收到宿主的会话文件)\n\n", g.tag, cfg.getURL())
 			}
 			if cfg.open {
-				go openBrowser(cfg.url)
+				go openBrowser(cfg.getURL())
 			}
 			if cfg.shots != "" {
 				go func() {
@@ -682,11 +710,12 @@ func (g *gen) supervise(cfg *config) error {
 	}
 }
 
-// waitWork blocks until a watched file changes, the page asks for a rebuild,
-// or the host exits.
-// waitWorkEvents is waitWork driven by filesystem events instead of a clock.
-// Events are already debounced by the watcher, so there is no settle step.
-func waitWorkEvents(root, tag string, cmd *exec.Cmd, wake <-chan struct{}, changed <-chan string) {
+// waitWork blocks until a watched file changes or the page asks for a
+// rebuild. waitWorkEvents is waitWork driven by filesystem events instead of
+// a clock. Events are already debounced by the watcher, so there is no settle
+// step. A host death needs no special case: the reaper signals the same wake
+// channel, so a crashed host is treated as work and rebuilt.
+func waitWorkEvents(root, tag string, wake <-chan struct{}, changed <-chan string) {
 	for {
 		select {
 		case <-wake:
@@ -695,15 +724,11 @@ func waitWorkEvents(root, tag string, cmd *exec.Cmd, wake <-chan struct{}, chang
 		case name := <-changed:
 			fmt.Printf("%s  change in %s\n", tag, name)
 			return
-		case <-time.After(500 * time.Millisecond):
-			if cmd != nil && cmd.ProcessState != nil {
-				return
-			}
 		}
 	}
 }
 
-func waitWork(root, tag string, interval time.Duration, cmd *exec.Cmd, wake <-chan struct{}) {
+func waitWork(root, tag string, interval time.Duration, wake <-chan struct{}) {
 	before := snapshot(watchFiles(root))
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
@@ -713,9 +738,6 @@ func waitWork(root, tag string, interval time.Duration, cmd *exec.Cmd, wake <-ch
 			fmt.Printf("%s  收到重建请求\n", tag)
 			return
 		case <-tick.C:
-			if cmd != nil && cmd.ProcessState != nil {
-				return
-			}
 			after := snapshot(watchFiles(root))
 			if name := firstChange(before, after); name != "" {
 				// Save-as often writes a file more than once (temp file +
@@ -745,6 +767,9 @@ func settle(root string, interval time.Duration) {
 
 // firstChange names the first file that differs between two snapshots.
 func firstChange(before, after []stamp) string {
+	if len(after) == 0 {
+		return "" // e.g. every watched file vanished: nothing to name
+	}
 	if len(after) != len(before) {
 		return filepath.Base(after[len(after)-1].path)
 	}
@@ -821,6 +846,12 @@ func (g *gen) startControl() string {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/rebuild", func(rw http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			// The host calls this with POST (its /api/rebuild forwards); a
+			// stray GET is not a rebuild order.
+			http.Error(rw, "POST only", http.StatusMethodNotAllowed)
+			return
+		}
 		select {
 		case g.wake <- struct{}{}:
 		default:
@@ -834,11 +865,12 @@ func (g *gen) startControl() string {
 
 // pushBuilding tells the running host that a compile is underway.
 func pushBuilding(cfg *config, on bool) {
-	if cfg.url == "" {
+	url := cfg.getURL()
+	if url == "" {
 		return
 	}
 	body, _ := json.Marshal(map[string]bool{"building": on})
-	resp, err := httpClient.Post(strings.TrimSuffix(cfg.url, "/")+"/api/building", "application/json", strings.NewReader(string(body)))
+	resp, err := httpClient.Post(strings.TrimSuffix(url, "/")+"/api/building", "application/json", strings.NewReader(string(body)))
 	if err == nil {
 		resp.Body.Close()
 	}
@@ -848,10 +880,11 @@ func pushBuilding(cfg *config, on bool) {
 // replaces it can pick up where it left off (only for apps implementing
 // StateSaver).
 func dumpState(cfg *config) {
-	if cfg.url == "" {
+	url := cfg.getURL()
+	if url == "" {
 		return
 	}
-	resp, err := httpClient.Post(strings.TrimSuffix(cfg.url, "/")+"/api/dump", "application/json", nil)
+	resp, err := httpClient.Post(strings.TrimSuffix(url, "/")+"/api/dump", "application/json", nil)
 	if err != nil {
 		return
 	}
@@ -865,13 +898,14 @@ func dumpState(cfg *config) {
 // always has.
 func fetchNavLog(cfg *config, navFile string) {
 	verbose := os.Getenv("MYGO_PREVIEW_VERBOSE") != ""
-	if cfg.url == "" || navFile == "" {
+	url := cfg.getURL()
+	if url == "" || navFile == "" {
 		if verbose {
-			fmt.Printf("navlog: skip (url=%q navFile=%q)\n", cfg.url, navFile)
+			fmt.Printf("navlog: skip (url=%q navFile=%q)\n", url, navFile)
 		}
 		return
 	}
-	resp, err := httpClient.Get(strings.TrimSuffix(cfg.url, "/") + "/api/navlog")
+	resp, err := httpClient.Get(strings.TrimSuffix(url, "/") + "/api/navlog")
 	if err != nil {
 		if verbose {
 			fmt.Printf("navlog: GET failed: %v\n", err)
@@ -886,7 +920,7 @@ func fetchNavLog(cfg *config, navFile string) {
 	// The view the designer switched to by name (editor cursor): restored
 	// exactly on the next host, ahead of the label replay.
 	var viewName string
-	if sr, err := httpClient.Get(strings.TrimSuffix(cfg.url, "/") + "/api/stats"); err == nil {
+	if sr, err := httpClient.Get(strings.TrimSuffix(url, "/") + "/api/stats"); err == nil {
 		var st struct {
 			View string `json:"view"`
 		}
@@ -924,7 +958,11 @@ func patchText(cfg *config, oldText, newText string) (int, time.Duration, error)
 	body, _ := json.Marshal(map[string]any{
 		"pairs": []map[string]string{{"old": oldText, "new": newText}},
 	})
-	resp, err := httpClient.Post(strings.TrimSuffix(cfg.url, "/")+"/api/patchtext", "application/json", bytes.NewReader(body))
+	url := cfg.getURL()
+	if url == "" {
+		return 0, 0, fmt.Errorf("no host running")
+	}
+	resp, err := httpClient.Post(strings.TrimSuffix(url, "/")+"/api/patchtext", "application/json", bytes.NewReader(body))
 	if err != nil {
 		return 0, 0, err
 	}
@@ -962,12 +1000,14 @@ func reloadHost(cfg *config) (time.Duration, error) {
 	return time.Duration(out.MS * float64(time.Millisecond)), nil
 }
 
-// setChild records the running host so an interrupt can stop it.
-func (g *gen) setChild(cmd *exec.Cmd, parentEnd *os.File) {
+// setChild records the running host so an interrupt can stop it, and returns
+// the channel the reaper closes once the process is collected.
+func (g *gen) setChild(cmd *exec.Cmd, parentEnd *os.File) chan struct{} {
+	gone := make(chan struct{})
 	g.mu.Lock()
-	g.child = cmd
-	g.parentEnd = parentEnd
+	g.child, g.childGone, g.parentEnd = cmd, gone, parentEnd
 	g.mu.Unlock()
+	return gone
 }
 
 // waitSession waits for the host to publish where it listens. The OS picks the
@@ -988,25 +1028,46 @@ func waitSession(path string, d time.Duration) string {
 	return ""
 }
 
-// childNow returns the running host, if any.
-func (g *gen) childNow() *exec.Cmd {
+// hostAlive reports whether the recorded host process is still running.
+// The reaper owns cmd.Wait, so liveness comes from its channel rather than
+// from reading cmd.ProcessState underneath it (a data race) — and the old
+// two-step childNow() != nil && childNow().ProcessState == nil check could
+// also panic when the signal handler nilled the child in between.
+func (g *gen) hostAlive() bool {
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.child
+	cmd, gone := g.child, g.childGone
+	g.mu.Unlock()
+	if cmd == nil || gone == nil {
+		return false
+	}
+	select {
+	case <-gone:
+		return false
+	default:
+		return true
+	}
 }
 
-// stopChild kills the running host, if any.
+// stopChild kills the running host, if any. The reaper owns cmd.Wait, so
+// this only kills and then gives it a moment to collect the process: on
+// Windows the exe stays locked until the child is fully gone, and the next
+// step renames a fresh build over it.
 func (g *gen) stopChild() {
 	g.mu.Lock()
-	cmd, end := g.child, g.parentEnd
-	g.child, g.parentEnd = nil, nil
+	cmd, end, gone := g.child, g.parentEnd, g.childGone
+	g.child, g.childGone, g.parentEnd = nil, nil, nil
 	g.mu.Unlock()
 	if cmd != nil && cmd.Process != nil {
 		cmd.Process.Kill()
-		cmd.Wait()
 	}
 	if end != nil {
 		end.Close()
+	}
+	if gone != nil {
+		select {
+		case <-gone:
+		case <-time.After(2 * time.Second):
+		}
 	}
 }
 
@@ -1049,33 +1110,6 @@ func relTo(root, p string) string {
 		return "."
 	}
 	return "./" + filepath.ToSlash(rel)
-}
-
-// waitChange blocks until a watched .go file changes, or the host exits.
-func waitChange(root string, tag string, interval time.Duration, cmd *exec.Cmd) {
-	before := snapshot(watchFiles(root))
-	for {
-		if cmd != nil && cmd.ProcessState != nil {
-			return
-		}
-		time.Sleep(interval)
-		after := snapshot(watchFiles(root))
-		if len(after) != len(before) {
-			fmt.Printf("%s  + %s\n", tag, filepath.Base(after[len(after)-1].path))
-			return
-		}
-		changed := false
-		for i, a := range after {
-			if i < len(before) && !a.mt.Equal(before[i].mt) {
-				fmt.Printf("%s  change in %s\n", tag, filepath.Base(a.path))
-				changed = true
-				break
-			}
-		}
-		if changed {
-			return
-		}
-	}
 }
 
 type stamp struct {

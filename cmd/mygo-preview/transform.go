@@ -319,7 +319,7 @@ func pruneImports(f *ast.File) {
 		if err != nil {
 			return true
 		}
-		return used[importBase(p)]
+		return used[importIdent(p)]
 	}
 
 	first := (*ast.GenDecl)(nil)
@@ -350,10 +350,50 @@ func pruneImports(f *ast.File) {
 	f.Decls = decls
 }
 
-// importBase guesses the package name an import binds without an alias.
-func importBase(path string) string {
-	if i := strings.LastIndexByte(path, '/'); i >= 0 {
-		path = path[i+1:]
+// importIdent guesses the identifier an unaliased import binds: the last
+// path segment, minus a major-version or repo suffix — gopkg.in/yaml.v2
+// binds as yaml, gopkg.in/yaml.v3 also as yaml (their package clauses both
+// say `package yaml`). Checking usage against the raw segment would treat
+// "yaml." as an orphan and prune an import the generated main still needs.
+// Ambiguous cases keep the import: pruning a needed import breaks the build,
+// while keeping an unused one only costs a gofmt.
+func importIdent(path string) string {
+	seg := path
+	if i := strings.LastIndexByte(seg, '/'); i >= 0 {
+		seg = seg[i+1:]
 	}
-	return path
+	if i := strings.LastIndexByte(seg, '.'); i > 0 {
+		// a dotted tail is either a version (yaml.v2) or a repo name
+		// (go-jwt.v3); the part before it is the package name unless it is
+		// itself the package clause (net/url keeps url, text/template keeps
+		// template). Heuristic: drop only a version-like tail (\d+$ or v\d+),
+		// keep everything else so "my.pkg" still matches "pkg".
+		tail, head := seg[i+1:], seg[:i]
+		if isVersionTail(tail) {
+			seg = head
+		}
+	}
+	return seg
+}
+
+// isVersionTail reports whether s looks like a version suffix: v2, v11, or a
+// bare major digit as gopkg.in writes it (yaml.v2).
+func isVersionTail(s string) bool {
+	if s == "" {
+		return false
+	}
+	if s[0] == 'v' && len(s) > 1 {
+		for _, c := range s[1:] {
+			if c < '0' || c > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }

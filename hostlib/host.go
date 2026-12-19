@@ -158,7 +158,6 @@ type host struct {
 	dirty    bool
 	lastPix  []byte
 	rows     []byte         // stride-compaction scratch
-	out      []byte         // copy handed to the network, made under the lock
 	navLog   []string       // labels the host navigated by (see session.go)
 	views    map[string]any // named views switchable at runtime (see Views)
 	viewName string         // the name of the currently served view, "" for View
@@ -251,12 +250,13 @@ func Serve(o Options) error {
 	mux.HandleFunc("/frame.raw", func(rw http.ResponseWriter, r *http.Request) {
 		hp.mu.Lock()
 		pix, w, h, id, ok := hp.rasterLocked(sinceOf(r))
+		var buf []byte
 		if ok {
 			// The tester may rasterise again before this response is written,
-			// so hand the network its own copy.
-			hp.out = append(hp.out[:0], pix...)
+			// and concurrent polls must not share one buffer: hand the
+			// network its own copy, made under the lock.
+			buf = append([]byte(nil), pix...)
 		}
-		buf, w, h := hp.out, w, h
 		hp.mu.Unlock()
 		rw.Header().Set("Cache-Control", "no-store")
 		rw.Header().Set("X-Cursor", hp.cursor())
@@ -293,7 +293,7 @@ func Serve(o Options) error {
 		x, y, ok := hp.clickText(text)
 		if ok {
 			// Navigations are remembered so the view being edited survives a
-			// recompile (see session.go). The cap lives in pushNavLog.
+			// recompile (see session.go); the cap keeps the log bounded.
 			hp.mu.Lock()
 			hp.navLog = append(hp.navLog, text)
 			if len(hp.navLog) > navLogCap {
@@ -328,6 +328,9 @@ func Serve(o Options) error {
 	})
 	// /api/dump writes the app's state so the next build can pick it up.
 	mux.HandleFunc("/api/dump", func(rw http.ResponseWriter, r *http.Request) {
+		if !postOnly(rw, r) {
+			return
+		}
 		rw.Header().Set("Content-Type", "application/json")
 		saver, ok := o.App.(StateSaver)
 		if !ok || o.StateFile == "" {
@@ -339,7 +342,15 @@ func Serve(o Options) error {
 			fmt.Fprintf(rw, `{"ok":false,"reason":%q}`, err.Error())
 			return
 		}
-		if err := os.WriteFile(o.StateFile, b, 0o644); err != nil {
+		// tmp+rename, like writeSession: a rebuild may read the state file
+		// while this dump is being written.
+		tmp := o.StateFile + ".tmp"
+		err = os.WriteFile(tmp, b, 0o644)
+		if err == nil {
+			err = os.Rename(tmp, o.StateFile)
+		}
+		if err != nil {
+			os.Remove(tmp)
 			fmt.Fprintf(rw, `{"ok":false,"reason":%q}`, err.Error())
 			return
 		}
@@ -348,6 +359,9 @@ func Serve(o Options) error {
 	// /api/patchtext rewrites a changed string literal in this process and
 	// repaints: the "changed one label" case needs no recompile at all.
 	mux.HandleFunc("/api/patchtext", func(rw http.ResponseWriter, r *http.Request) {
+		if !postOnly(rw, r) {
+			return
+		}
 		var in struct {
 			Pairs []TextPatch `json:"pairs"`
 		}
@@ -379,11 +393,18 @@ func Serve(o Options) error {
 			fmt.Fprintf(rw, `{"ok":false,"reason":%q}`, err.Error())
 			return
 		}
-		resp.Body.Close()
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			fmt.Fprintf(rw, `{"ok":false,"reason":%q}`, fmt.Sprintf("the tool answered HTTP %d", resp.StatusCode))
+			return
+		}
 		fmt.Fprint(rw, `{"ok":true}`)
 	})
 	// /api/building is pushed by the tool: true while it compiles.
 	mux.HandleFunc("/api/building", func(rw http.ResponseWriter, r *http.Request) {
+		if !postOnly(rw, r) {
+			return
+		}
 		var in struct {
 			Building bool `json:"building"`
 		}
@@ -469,6 +490,9 @@ func Serve(o Options) error {
 	// /api/builderr is pushed by the mygo-preview tool when a rebuild of the
 	// surrounding project failed: the last good build keeps serving.
 	mux.HandleFunc("/api/builderr", func(rw http.ResponseWriter, r *http.Request) {
+		if !postOnly(rw, r) {
+			return
+		}
 		var in struct {
 			Err string `json:"err"`
 		}
@@ -590,6 +614,17 @@ func sinceOf(r *http.Request) int {
 	return n
 }
 
+// postOnly rejects requests that are not POSTs: the tool-push and
+// state-changing endpoints accept POST only. (GET /api/navlog is a
+// documented exception — the tool reads the log before a rebuild.)
+func postOnly(rw http.ResponseWriter, r *http.Request) bool {
+	if r.Method == http.MethodPost {
+		return true
+	}
+	http.Error(rw, "POST only", http.StatusMethodNotAllowed)
+	return false
+}
+
 // rasterLocked returns the current frame's pixels and id, and reports whether
 // they differ from what the client already has. An idle UI costs a Dirty check
 // and a memcmp, not a rasterise and a PNG encode.
@@ -654,6 +689,7 @@ func (hp *host) png(since int) (data []byte, raster time.Duration, total time.Du
 	enc := png.Encoder{CompressionLevel: png.BestSpeed}
 	if err := enc.Encode(&buf, img); err != nil {
 		log.Printf("encode: %v", err)
+		return nil, raster, time.Since(t0), id, false
 	}
 	hp.frames++
 	return buf.Bytes(), raster, time.Since(t0), id, true
@@ -692,11 +728,14 @@ func (hp *host) reload() (time.Duration, string) {
 	if hp.opt.OnReload != nil {
 		hp.opt.OnReload()
 	}
-	hp.tt.Close()
 	var v any
 	if hp.viewName != "" {
 		v = hp.views[hp.viewName]
 	}
+	// The old tester stays alive until the new one exists: on newTester
+	// failure the last good build keeps serving (the same rule a failed
+	// recompile follows). The old tester is closed last.
+	old := hp.tt
 	if v != nil {
 		tt, err := newTester(v, hp.w, hp.h)
 		if err != nil {
@@ -704,6 +743,7 @@ func (hp *host) reload() (time.Duration, string) {
 		}
 		tt.SetScale(hp.scale)
 		hp.tt = tt
+		old.Close()
 		hp.fitToContent()
 	} else {
 		tt, err := newTester(hp.opt.View, hp.w, hp.h)
@@ -712,6 +752,7 @@ func (hp *host) reload() (time.Duration, string) {
 		}
 		tt.SetScale(hp.scale)
 		hp.tt = tt
+		old.Close()
 	}
 	hp.resetFrame()
 	hp.lastReload = time.Since(t0)
@@ -734,13 +775,16 @@ func (hp *host) switchView(v any) (time.Duration, string) {
 	if hp.opt.OnReload != nil {
 		hp.opt.OnReload()
 	}
-	hp.tt.Close()
+	// Close the old tester only after the new one exists: on failure the
+	// previous view keeps serving (see reload).
+	old := hp.tt
 	tt, err := newTester(v, hp.w, hp.h)
 	if err != nil {
 		return time.Since(t0), err.Error()
 	}
 	tt.SetScale(hp.scale)
 	hp.tt = tt
+	old.Close()
 	hp.fitToContent()
 	hp.resetFrame()
 	return time.Since(t0), ""
@@ -791,7 +835,9 @@ func (hp *host) fitToContent() {
 // unreliable alone — Find hands back clipped 0x0 copies for some elements
 // (their x/y is real, w/h is not), and the pixel scan misses low-contrast
 // widgets — so the bounds are seeded from element positions, extended by
-// positive rects, and unioned with the pixel scan. The lock must be held by
+// positive rects, and unioned with the pixel scan. Find speaks DIPs but the
+// raster is device pixels (hp.scale of a DIP), so the scan's bounds are
+// divided by the scale before they join the mix. The lock must be held by
 // the caller.
 func (hp *host) contentBox() (float32, float32) {
 	minX, minY := float32(1e9), float32(1e9)
@@ -822,21 +868,26 @@ func (hp *host) contentBox() (float32, float32) {
 	if b.Dx() > 0 && b.Dy() > 0 {
 		w, h := b.Dx(), b.Dy()
 		bg := bgColorAt(img)
+		s := hp.scale
+		if s <= 0 {
+			s = 1
+		}
 		for y := 0; y < h; y++ {
 			row := img.Pix[y*img.Stride : y*img.Stride+w*4]
 			for x := 0; x < w; x++ {
 				if row[x*4] != bg[0] || row[x*4+1] != bg[1] || row[x*4+2] != bg[2] {
-					if float32(x) < minX {
-						minX = float32(x)
+					px, py := float32(x)/s, float32(y)/s
+					if px < minX {
+						minX = px
 					}
-					if float32(x) > maxX {
-						maxX = float32(x)
+					if px > maxX {
+						maxX = px
 					}
-					if float32(y) < minY {
-						minY = float32(y)
+					if py < minY {
+						minY = py
 					}
-					if float32(y) > maxY {
-						maxY = float32(y)
+					if py > maxY {
+						maxY = py
 					}
 				}
 			}
@@ -848,13 +899,6 @@ func (hp *host) contentBox() (float32, float32) {
 	return maxX - minX, maxY - minY
 }
 
-func abs32(v float32) float32 {
-	if v < 0 {
-		return -v
-	}
-	return v
-}
-
 // restoreAppView returns to the application's own root view at the size the
 // app asked for: the "preview the whole program" path. The lock must be held
 // by the caller.
@@ -863,13 +907,14 @@ func (hp *host) restoreAppView() (time.Duration, string) {
 	if hp.opt.OnReload != nil {
 		hp.opt.OnReload()
 	}
-	hp.tt.Close()
+	old := hp.tt
 	tt, err := newTester(hp.opt.View, hp.appW, hp.appH)
 	if err != nil {
 		return time.Since(t0), err.Error()
 	}
 	tt.SetScale(hp.scale)
 	hp.tt = tt
+	old.Close()
 	hp.w, hp.h = hp.appW, hp.appH
 	hp.resetFrame()
 	return time.Since(t0), ""
@@ -903,9 +948,9 @@ func (hp *host) watchTheme() {
 		}
 		mt := fi.ModTime()
 		hp.mu.Lock()
-		worthReading := !mt.Equal(hp.themeMtime)
+		read := themeWorthReading(mt, hp.themeMtime, ticks)
 		hp.mu.Unlock()
-		if !worthReading && ticks%50 != 0 {
+		if !read {
 			continue
 		}
 		b, err := os.ReadFile(file)
@@ -914,9 +959,12 @@ func (hp *host) watchTheme() {
 		}
 		hp.mu.Lock()
 		same := string(b) == hp.themeText
+		// The mtime is recorded even when the content is unchanged: it is the
+		// hint for the next tick's decision, and a same-content read that
+		// leaves it stale would re-read the file 10 times a second forever.
+		hp.themeMtime = mt
 		if !same {
 			hp.themeText = string(b)
-			hp.themeMtime = mt
 		}
 		hp.mu.Unlock()
 		if same {
@@ -930,6 +978,13 @@ func (hp *host) watchTheme() {
 	}
 }
 
+// themeWorthReading decides one watcher tick: read the file when its
+// modification time moved (the hint — NTFS can leave it on a same-length
+// overwrite) or every 50th tick (the floor for filesystems that lie about
+// mtime in both directions).
+func themeWorthReading(mt, recorded time.Time, ticks int) bool {
+	return !mt.Equal(recorded) || ticks%50 == 0
+}
 func (hp *host) statsJSON() string {
 	hp.mu.Lock()
 	defer hp.mu.Unlock()
@@ -967,24 +1022,49 @@ func (hp *host) find(text string) (rect, bool) {
 // clickText clicks the element labelled text, searching the scrollable lists
 // on screen for it. Long sidebars only expose the rows inside their viewport,
 // so each candidate column is rewound to its top and then scanned one row at
-// a time; the click happens as soon as the target becomes reachable.
+// a time; the click happens as soon as the target becomes reachable. The
+// result is where the click landed: the centre of the element the driver
+// picked, in the window's DIPs (0,0 when ClickLabel does not hand one back).
 //
 // This is the coordinate-free navigation hook used by tests and by the page
 // walker: "click the row called Table" instead of "click (142, 220)".
 func (hp *host) clickText(text string) (x, y float32, ok bool) {
 	hp.mu.Lock()
 	defer hp.mu.Unlock()
+	return hp.clickTextLocked(text)
+}
+
+// clickTextLocked is clickText for a caller that already holds the lock
+// (the navigation replay: re-locking here would deadlock a non-reentrant
+// mutex). It reports the clicked element's centre from the driver's own
+// rect, when the driver hands one back.
+func (hp *host) clickTextLocked(text string) (x, y float32, ok bool) {
+	centre := func() (float32, float32, bool) {
+		// ClickLabel picks a reachable instance: clipped copies of a row are
+		// listed first and have empty rects, so Find would hand back a dead
+		// one. The rect of the label it clicked is the same element, looked
+		// up again — the first hit with a non-empty rect is it.
+		for _, t := range hp.tt.Texts() {
+			if t != text {
+				continue
+			}
+			if r, ok := hp.tt.Find(t); ok && r.W > 0 && r.H > 0 {
+				return r.X + r.W/2, r.Y + r.H/2, true
+			}
+		}
+		return 0, 0, true // clicked; the rect just was not recoverable
+	}
 	// ClickLabel picks a reachable instance: clipped copies of a row are
 	// listed first and have empty rects, so Find would hand back a dead one.
 	if err := hp.tt.ClickLabel(text); err == nil {
-		return 0, 0, true
+		return centre()
 	}
 	for _, p := range hp.probePoints() {
 		hp.tt.Scroll(p.X, p.Y, 0, -1e6) // rewind to the top
 		step := hp.scrollStep(p)
 		for i := 0; i < 240; i++ {
 			if err := hp.tt.ClickLabel(text); err == nil {
-				return 0, 0, true
+				return centre()
 			}
 			hp.tt.Scroll(p.X, p.Y, 0, step)
 		}

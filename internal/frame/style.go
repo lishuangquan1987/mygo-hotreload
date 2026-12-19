@@ -620,6 +620,11 @@ func evalExpr(e ast.Expr, sc *scope, w *walker) (string, bool) {
 	case *ast.BasicLit:
 		switch x.Kind {
 		case token.STRING:
+			// Unquote properly: Trim leaves escape sequences literal (\n
+			// would render as backslash-n in the wireframe).
+			if s, err := strconv.Unquote(x.Value); err == nil {
+				return s, true
+			}
 			return strings.Trim(x.Value, "\"`"), true
 		case token.INT, token.FLOAT:
 			return x.Value, true
@@ -678,11 +683,11 @@ func evalExpr(e ast.Expr, sc *scope, w *walker) (string, bool) {
 			if len(parts) >= 1 {
 				f := parts[0]
 				for _, s := range parts[1:] {
-					i := strings.IndexAny(f, "%v%s%d")
-					if i < 0 || i+2 > len(f) {
-						break
+					repl, ok := sprintfVerb(f, s)
+					if !ok {
+						return "", false // a verb we do not reproduce: stay honest
 					}
-					f = f[:i] + s + f[i+2:]
+					f = repl
 				}
 				return f, true
 			}
@@ -707,6 +712,78 @@ func arg0(call *ast.CallExpr) ast.Expr {
 		return call.Args[0]
 	}
 	return nil
+}
+
+// sprintfVerb replaces the FIRST format verb in f with s, parsed properly:
+// flags/width/precision are consumed, so "%02d items" consumes "%02d" —
+// and a numeric argument is zero-padded to the width, as %02d renders it.
+// ok is false for verbs whose rendering a wireframe cannot reproduce (the
+// caller then refuses the whole Sprintf).
+func sprintfVerb(f, s string) (string, bool) {
+	for i := 0; i < len(f); i++ {
+		if f[i] != '%' {
+			continue
+		}
+		j := i + 1
+		// flags
+		flagStart := j
+		for j < len(f) && strings.ContainsRune("-+ #", rune(f[j])) {
+			j++
+		}
+		// width (digits or *)
+		widthStart, widthEnd := j, j
+		for j < len(f) && f[j] >= '0' && f[j] <= '9' {
+			j++
+		}
+		widthEnd = j
+		// precision
+		precStart, precEnd := j, j
+		if j < len(f) && f[j] == '.' {
+			j++
+			precStart = j
+			for j < len(f) && f[j] >= '0' && f[j] <= '9' {
+				j++
+			}
+			precEnd = j
+		}
+		if j >= len(f) {
+			return "", false // trailing '%': malformed
+		}
+		switch f[j] {
+		case 'v', 's', 'd':
+			out := s
+			if widthEnd > widthStart && f[j] != 's' {
+				if n, err := strconv.Atoi(s); err == nil {
+					// width present: zero-pad (the common %02d case); an
+					// explicit '-' flag left-pads with spaces instead
+					w, werr := strconv.Atoi(f[widthStart:widthEnd])
+					if werr == nil && len(out) < w {
+						if strings.ContainsRune(f[flagStart:widthStart], '-') {
+							// left-align: pad with spaces after
+							out = s + strings.Repeat(" ", w-len(out))
+						} else if n >= 0 || f[flagStart:widthStart] != "" {
+							out = strings.Repeat("0", w-len(out)) + out
+							if n < 0 {
+								out = "-" + strings.Repeat("0", w-len(out)-1) + s[1:]
+							}
+						} else {
+							out = strings.Repeat("0", w-len(out)) + out
+						}
+					}
+				}
+			}
+			_ = precStart
+			_ = precEnd
+			return f[:i] + out + f[j+1:], true
+		case '%':
+			// "%%" is an escaped percent: keep scanning after it
+			i = j
+			continue
+		default:
+			return "", false // %q, %x, %t, …: not reproduced
+		}
+	}
+	return "", false // no verb found: argument count mismatch
 }
 
 // mul returns a*b as a decimal string (used by Space(n)=n*Spacing).

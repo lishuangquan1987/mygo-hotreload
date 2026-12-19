@@ -74,7 +74,7 @@ func (w *watcher) add(dir string) {
 
 func skipDir(name string) bool {
 	switch name {
-	case ".git", "node_modules", "vendor", "testdata", "mygopreview", ".idea", ".vscode":
+	case ".git", "node_modules", "vendor", "testdata", ".mygopreview", "mygopreview", ".idea", ".vscode":
 		return true
 	}
 	return strings.HasPrefix(name, ".")
@@ -143,6 +143,7 @@ func (w *watcher) loop() {
 				pendTheme = true
 				arm()
 			case strings.HasSuffix(name, ".go") &&
+				!strings.Contains(name, string(filepath.Separator)+".mygopreview"+string(filepath.Separator)) &&
 				!strings.Contains(name, string(filepath.Separator)+"mygopreview"+string(filepath.Separator)):
 				pendGo = true
 				arm()

@@ -14,7 +14,6 @@ package frame
 // placeholder («expr»): runtime values are never invented.
 
 import (
-	"fmt"
 	"go/ast"
 	"go/token"
 	"strconv"
@@ -142,6 +141,12 @@ func (w *walker) expr(e ast.Expr, sc *scope) (js string, ok bool) {
 		if c := sc.cellFor(x.Name); c != nil {
 			return c.name, true
 		}
+		// A package-level signal (var clicks = ui.NewSignal(0)): discovered
+		// by discoverSignals, claimed lazily by the view that reads it —
+		// the same lazy-claim rule a struct-field signal follows.
+		if c := w.packageSignalCell(x.Name, sc); c != nil {
+			return c.name, true
+		}
 		if v, ok := evalExpr(e, sc, w); ok {
 			// A constant (enum, theme token) the static evaluator knows.
 			if _, err := strconv.ParseFloat(v, 64); err == nil {
@@ -171,7 +176,11 @@ func (w *walker) expr(e ast.Expr, sc *scope) (js string, ok bool) {
 		a, aok := w.expr(x.X, sc)
 		b, bok := w.expr(x.Y, sc)
 		if aok && bok {
-			return "(" + a + " " + binOp(x.Op) + " " + b + ")", true
+			op, ok := binOp(x.Op)
+			if !ok {
+				return "", false // an operator the runtime cannot evaluate
+			}
+			return "(" + a + " " + op + " " + b + ")", true
 		}
 	case *ast.CallExpr:
 		return w.callExpr(x, sc)
@@ -193,34 +202,38 @@ func (w *walker) expr(e ast.Expr, sc *scope) (js string, ok bool) {
 	return "", false
 }
 
-func binOp(op token.Token) string {
+// binOp maps a Go binary operator to its JS counterpart. ok is false for
+// operators a guard cannot reproduce — the caller then keeps the guard
+// static instead of emitting a comment that makes `new Function` throw and
+// silently disable the page's live behaviour.
+func binOp(op token.Token) (string, bool) {
 	switch op {
 	case token.ADD:
-		return "+"
+		return "+", true
 	case token.SUB:
-		return "-"
+		return "-", true
 	case token.MUL:
-		return "*"
+		return "*", true
 	case token.QUO:
-		return "/"
+		return "/", true
 	case token.EQL:
-		return "==="
+		return "===", true
 	case token.NEQ:
-		return "!=="
+		return "!==", true
 	case token.LSS:
-		return "<"
+		return "<", true
 	case token.GTR:
-		return ">"
+		return ">", true
 	case token.LEQ:
-		return "<="
+		return "<=", true
 	case token.GEQ:
-		return ">="
+		return ">=", true
 	case token.LAND:
-		return "&&"
+		return "&&", true
 	case token.LOR:
-		return "||"
+		return "||", true
 	}
-	return "/*?*/"
+	return "", false
 }
 
 // callExpr compiles the calls view code writes inside state expressions:
@@ -430,13 +443,30 @@ func (w *walker) declareSignal(name string, rhs ast.Expr, sc *scope) bool {
 	return true
 }
 
+// packageSignalCell claims a package-level signal cell lazily: `clicks` is
+// a package var wired to ui.NewSignal by discoverSignals, and a view reading
+// the bare name gets a cell just like a signal variable declared in the view.
+func (w *walker) packageSignalCell(name string, sc *scope) *cell {
+	if sc == nil || sc.state == nil || w.a == nil {
+		return nil
+	}
+	if init, wired := w.a.signals[name]; wired {
+		return sc.state.declareCell(name, name, init)
+	}
+	return nil
+}
+
 // signalCell resolves the state cell a .Set/.Update call writes: the signal
-// is either a view-local variable (`n := ui.NewSignal(0)`) or a struct field
-// wired by a constructor (`a.page`, claimed lazily).
+// is either a view-local variable (`n := ui.NewSignal(0)`), a struct field
+// wired by a constructor (`a.page`, claimed lazily), or a package-level
+// signal var (`clicks`, discovered by discoverSignals).
 func (w *walker) signalCell(sig ast.Expr, sc *scope) *cell {
 	switch x := sig.(type) {
 	case *ast.Ident:
-		return sc.cellFor(x.Name)
+		if c := sc.cellFor(x.Name); c != nil {
+			return c
+		}
+		return w.packageSignalCell(x.Name, sc)
 	case *ast.SelectorExpr:
 		if id, ok := x.X.(*ast.Ident); ok && sc.state != nil {
 			key := id.Name + "." + x.Sel.Name
@@ -444,6 +474,13 @@ func (w *walker) signalCell(sig ast.Expr, sc *scope) *cell {
 				return c
 			}
 			if init, wired := w.a.signals[key]; wired {
+				return sc.state.declareCell(key, key, init)
+			}
+			// The constructor wired the field through a composite literal
+			// whose receiver spelling differs from this view's receiver
+			// name (App.page wired as "app.page", read here as "a.page"):
+			// fall back to the bare-field key discoverSignals also records.
+			if init, wired := w.a.signals[x.Sel.Name]; wired {
 				return sc.state.declareCell(key, key, init)
 			}
 		}
@@ -512,17 +549,29 @@ func (w *walker) signalUpdateExpr(e ast.Expr, param, cellJS string, sc *scope) (
 			a, aok := w.signalUpdateExpr(be.X, param, cellJS, sc)
 			b, bok := w.signalUpdateExpr(be.Y, param, cellJS, sc)
 			if aok && bok {
-				return "(" + a + " " + binOp(be.Op) + " " + b + ")", true
+				op, ok := binOp(be.Op)
+				if !ok {
+					return "", false
+				}
+				return "(" + a + " " + op + " " + b + ")", true
 			}
 			// One side may be a plain literal the expr compiler knows.
 			if aok {
 				if b2, bok2 := w.expr(be.Y, sc); bok2 {
-					return "(" + a + " " + binOp(be.Op) + " " + b2 + ")", true
+					op, ok := binOp(be.Op)
+					if !ok {
+						return "", false
+					}
+					return "(" + a + " " + op + " " + b2 + ")", true
 				}
 			}
 			if bok {
 				if a2, aok2 := w.expr(be.X, sc); aok2 {
-					return "(" + a2 + " " + binOp(be.Op) + " " + b + ")", true
+					op, ok := binOp(be.Op)
+					if !ok {
+						return "", false
+					}
+					return "(" + a2 + " " + op + " " + b + ")", true
 				}
 			}
 			return "", false
@@ -548,12 +597,18 @@ func (w *walker) signalUpdateExpr(e ast.Expr, param, cellJS string, sc *scope) (
 }
 
 // bindTarget names the cell a text input is bound to: the argument is the
-// cell itself (a *string from ui.Local, passed as `v`), or its address.
+// cell itself (a *string from ui.Local, passed as `v`), its address, or a
+// Signal — a view-local variable, a struct field, or a package-level var.
 func (w *walker) bindTarget(e ast.Expr, sc *scope) (string, bool) {
 	switch x := e.(type) {
 	case *ast.Ident:
 		if sc.state != nil {
 			if c := sc.cellFor(x.Name); c != nil {
+				return c.name, true
+			}
+			// A package-level signal var (ui.TextInput(name) where
+			// name = ui.NewSignal("")): claim it lazily.
+			if c := w.packageSignalCell(x.Name, sc); c != nil {
 				return c.name, true
 			}
 		}
@@ -565,6 +620,12 @@ func (w *walker) bindTarget(e ast.Expr, sc *scope) (string, bool) {
 		return w.bindTarget(x.X, sc)
 	case *ast.ParenExpr:
 		return w.bindTarget(x.X, sc)
+	case *ast.SelectorExpr:
+		// ui.TextInput(a.name): the field is a Signal wired by the
+		// constructor; signalCell claims it with the same key the reads use.
+		if c := w.signalCell(x, sc); c != nil {
+			return c.name, true
+		}
 	}
 	return "", false
 }
@@ -590,14 +651,6 @@ func (w *walker) rangeCount(x ast.Expr, sc *scope) (string, bool) {
 	}
 	return "1", false
 }
-
-// jsEscape makes a string safe inside a JS string literal in an HTML
-// attribute or script block.
-func jsEscape(s string) string {
-	return strings.NewReplacer("\\", "\\\\", "</", "<\\/").Replace(s)
-}
-
-var _ = fmt.Sprintf
 
 // cellFor is a nil-safe lookup: scopes created outside a page render (local
 // helper funcs walked without a state) have no cells.

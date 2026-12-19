@@ -47,6 +47,10 @@ let panel = undefined;
 let panelUrl = undefined;    // the URL the panel's iframe holds
 let statusItem = undefined;
 let pollTimer = undefined;
+let restartTimer = undefined;   // pending crash-restart countdown
+let autoStartTimer = undefined; // maybeAutoStart's delayed spawn
+let atChild = undefined;        // a running -at child (killed if stuck / on exit)
+let atRun = 0;                  // -at spawn counter; stale exit handlers must not clear the new run's guard
 let lastBuildErr = '';
 let out = undefined;
 
@@ -181,6 +185,11 @@ function activate(context) {
   statusItem.command = 'mygoPreview.show';
   context.subscriptions.push(statusItem);
 
+  // The output channel is a Disposable: without pushing it here every
+  // extension reload leaks one.
+  out = vscode.window.createOutputChannel('mygo preview');
+  context.subscriptions.push(out);
+
   context.subscriptions.push(
     vscode.commands.registerCommand('mygoPreview.start', () => startPreview()),
     vscode.commands.registerCommand('mygoPreview.stop', () => stopPreview()),
@@ -217,19 +226,49 @@ function activate(context) {
   );
 }
 
+// sessionAlive pings a folder's published session.json: an answering URL
+// means a preview is already serving the project (started from a terminal,
+// another window or another editor) and our own spawn would only fight it.
+async function sessionAlive(folderUri, timeoutMs = 1500) {
+  if (!folderUri) return false;
+  let url;
+  try {
+    const s = JSON.parse(fs.readFileSync(sessionPathFor(folderUri), 'utf8'));
+    url = s.url;
+  } catch {
+    return false; // no session file (or unreadable): nothing to yield to
+  }
+  if (!url) return false;
+  try {
+    await fetch(url.replace(/\/$/, '') + '/api/stats', { signal: AbortSignal.timeout(timeoutMs) });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // maybeAutoStart starts the preview when the workspace is a mygo project and
 // no preview is running for it. Detected by go.mod plus a mygo dependency —
 // the same signal importsMygoUI checks per file, but at the module level.
-function maybeAutoStart() {
+async function maybeAutoStart() {
   if (!vscode.workspace.getConfiguration('mygoPreview').get('autoStart', true)) return;
   if (proc && !proc.killed) return;
   if (userStopped) return;
-  if (!isMygoWorkspace()) return;
+  const folder = isMygoWorkspace();
+  if (!folder) return;
+  // An externally started preview owns this project's session already:
+  // spawning a second tool means two hosts fighting over one port.
+  if (await sessionAlive(folder.uri)) {
+    log(`auto-start skipped: ${folder.name} already has a live preview session`);
+    return;
+  }
   // A few hundred ms in: let VSCode finish opening folders before spawning.
-  setTimeout(() => {
-    if (!userStopped && (!proc || proc.killed) && isMygoWorkspace()) {
-      startPreview();
-    }
+  if (autoStartTimer) clearTimeout(autoStartTimer);
+  autoStartTimer = setTimeout(async () => {
+    autoStartTimer = undefined;
+    if (userStopped || (proc && !proc.killed) || !isMygoWorkspace()) return;
+    if (await sessionAlive(folder.uri)) return; // appeared while we waited
+    startPreview();
   }, 500);
 }
 
@@ -250,7 +289,35 @@ function isMygoWorkspace() {
 function deactivate() {
   stopFollow();
   stopPolling();
-  if (proc && !proc.killed) proc.kill();
+  if (restartTimer) { clearTimeout(restartTimer); restartTimer = undefined; }
+  if (autoStartTimer) { clearTimeout(autoStartTimer); autoStartTimer = undefined; }
+  if (proc && !proc.killed) proc.kill(); // the tool takes its host down with it
+  proc = undefined;
+  procRoot = undefined;
+  killAtChild();
+}
+
+// handleCrash cleans up after the tool died (exit or spawn error) and
+// schedules a restart with backoff, so a permanently broken setup (port
+// stolen, binary corrupt) does not spin. Deliberate stops and the settle
+// window mute it: the UI is already in the state the user asked for.
+function handleCrash(code) {
+  if (!proc) return; // already cleaned up (spawn 'error' ran before 'exit')
+  proc = undefined;
+  procRoot = undefined;
+  stopPolling();
+  if (Date.now() < stoppingUntil) return;
+  if (userStopped) return;
+  const delay = restartDelay;
+  restartDelay = Math.min(restartDelay * 2, MAX_RESTART_DELAY);
+  statusItem.text = `$(sync~spin) mygo: restarting in ${Math.round(delay / 1000)}s`;
+  statusItem.command = 'mygoPreview.start';
+  restartTimer = setTimeout(() => {
+    restartTimer = undefined;
+    if (userStopped || (proc && !proc.killed)) return;
+    restartDelay = INITIAL_RESTART_DELAY; // a healthy run resets the backoff
+    startPreview();
+  }, delay);
 }
 
 // --- starting/stopping the tool -------------------------------------------
@@ -291,31 +358,18 @@ async function startPreview(uri) {
     proc.on('error', (e) => {
       log(`preview failed to start: ${e.message}`);
       vscode.window.showErrorMessage(`mygo preview: ${e.message}`);
+      // A spawn error may never be followed by 'exit' (ENOENT): clean up and
+      // restart here, exactly like a crash, or every later startPreview bails
+      // at `if (proc && !proc.killed)` on the zombie handle forever.
+      handleCrash(-1);
     });
     proc.on('exit', (code) => {
       log(`preview exited (${code})`);
-      proc = undefined;
-      procRoot = undefined;
-      stopPolling();
-      if (Date.now() < stoppingUntil) return; // a deliberate stop already updated the UI
-      if (userStopped) return;
-      // Crashed or killed from outside: bring it back on its own, with a
-      // backoff so a permanently broken setup (port stolen, binary corrupt)
-      // does not spin. The status bar shows the countdown instead of dying.
-      // scheduleRestart handles the case where a start is still settling (the
-      // tool died during waitSession): startPreview would bounce off its own
-      // re-entrancy flag if called immediately.
-      const delay = restartDelay;
-      restartDelay = Math.min(restartDelay * 2, MAX_RESTART_DELAY);
-      statusItem.text = `$(sync~spin) mygo: restarting in ${Math.round(delay / 1000)}s`;
-      statusItem.command = 'mygoPreview.start';
-      setTimeout(() => {
-        if (userStopped || (proc && !proc.killed)) return;
-        restartDelay = INITIAL_RESTART_DELAY; // a healthy run resets the backoff
-        startPreview();
-      }, delay);
+      handleCrash(code);
     });
-    const url = await waitSession(30);
+    // The folder this spawn belongs to, not whatever projectOf(undefined)
+    // would guess: multi-root workspaces must wait on their own session.
+    const url = await waitSession(30, folder.uri);
     if (!url) {
       // Two cases: the tool died during the wait (the exit handler already
       // scheduled a restart — saying "not ready" would just be noise the
@@ -479,13 +533,29 @@ function showPanel(quiet) {
 // connection state, and the status bar polls the host from the extension
 // process, which is where a real outage is visible.
 function html(url) {
+  // The URL is interpolated into markup and handed to the webview: only a
+  // plain-text http(s) loopback origin belongs here, never arbitrary text
+  // that could carry attributes or a different scheme.
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    log(`refused to frame a non-URL: ${url}`);
+    return `<!doctype html><html><body style="margin:0;background:#14161d;color:#b6bccb;font:13px sans-serif;display:grid;place-items:center;height:100%">mygo preview: invalid preview URL</body></html>`;
+  }
+  const loopback = ['127.0.0.1', '[::1]', 'localhost'];
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !loopback.includes(parsed.hostname)) {
+    log(`refused to frame a non-loopback origin: ${url}`);
+    return `<!doctype html><html><body style="margin:0;background:#14161d;color:#b6bccb;font:13px sans-serif;display:grid;place-items:center;height:100%">mygo preview: not a loopback preview URL</body></html>`;
+  }
+  const safeUrl = parsed.toString().replace(/&/g, '&amp;').replace(/"/g, '&quot;');
   return `<!doctype html>
 <html><head><meta charset="utf-8">
 <style>
 html,body{margin:0;height:100%;background:#14161d}
 iframe{width:100%;height:100%;border:0;display:block}
 </style></head>
-<body><iframe src="${url}" allow="pointer-lock"></iframe></body></html>`;
+<body><iframe src="${safeUrl}" allow="pointer-lock"></iframe></body></html>`;
 }
 
 // --- view under the cursor --------------------------------------------------
@@ -495,8 +565,17 @@ iframe{width:100%;height:100%;border:0;display:block}
 // to it in-process. Nothing is compiled, so this is cheap enough to mash.
 // silent=true (auto-follow) keeps failures quiet: a cursor parked in a
 // non-view function is normal, not an error worth a popup.
-let atRunning = false;
 let atRunningSince = 0;
+// killAtChild stops a running -at child, if any: a stuck one (hung pipe,
+// antivirus scan of the exe) must be killed before a respawn, not left to
+// accumulate concurrent children.
+function killAtChild() {
+  if (atChild) {
+    try { atChild.kill(); } catch { /* already gone */ }
+    atChild = undefined;
+    atRunningSince = 0;
+  }
+}
 async function previewCursorView(silent) {
   const editor = vscode.window.activeTextEditor;
   if (!editor) return;
@@ -510,8 +589,9 @@ async function previewCursorView(silent) {
   }
   // A stuck -at child (hung pipe, antivirus scan of the exe) must not wedge
   // auto-follow forever: 10s is generous for a command that normally takes
-  // ~50ms, after that the guard clears and the next cursor move retries.
-  if (atRunning && Date.now() - atRunningSince < 10000) return;
+  // ~50ms, after that the child is killed so a fresh one can take over.
+  if (atChild && Date.now() - atRunningSince < 10000) return;
+  killAtChild();
   const file = editor.document.uri.fsPath;
   let tool;
   try {
@@ -521,21 +601,23 @@ async function previewCursorView(silent) {
     return;
   }
   const root = (projectOf(editor.document.uri) ?? projectOf())?.uri.fsPath ?? path.dirname(file);
-  atRunning = true;
   atRunningSince = Date.now();
   const child = spawn(tool, ['-at', file, '-line', String(editor.selection.active.line + 1)], { cwd: root });
+  atChild = child;
+  const run = ++atRun;
   let text = '';
   child.stdout.on('data', (d) => { text += d; });
   child.stderr.on('data', (d) => { text += d; });
   const done = (code) => {
-    atRunning = false;
+    if (run !== atRun) return; // a newer -at run owns the guard now
+    if (atChild === child) atChild = undefined;
     text = text.trim();
     log(`-at ${path.basename(file)} → ${text || `exit ${code}`}`);
     if (code !== 0) {
       if (!silent) statusItem.text = '$(error) mygo: not a view here';
       return;
     }
-    const viewName = text.replace('previewing ', '');
+    const viewName = text.replace('previewing ', '').replace(/\s*\([^)]*ms\)\s*$/, '');
     statusItem.text = `$(eye) ${viewName}`;
     if (panel) {
       panel.title = `mygo: ${viewName.split('/').pop()}`;
@@ -563,19 +645,26 @@ async function previewViewAt(uri, line) {
     return;
   }
   const root = (projectOf(uri) ?? projectOf())?.uri.fsPath ?? path.dirname(file);
+  killAtChild(); // a stuck -at child must not accumulate: kill before respawning
   const child = spawn(tool, ['-at', file, '-line', String(line)], { cwd: root });
+  atChild = child;
   let text = '';
   child.stdout.on('data', (d) => { text += d; });
   child.stderr.on('data', (d) => { text += d; });
-  child.on('error', () => { /* ENOENT: reported by the error message below */ });
+  child.on('error', (e) => {
+    atChild = undefined;
+    log(`-at ${path.basename(file)}:${line} → error: ${e.message}`);
+    vscode.window.showErrorMessage(`mygo preview: -at failed (${e.message})`);
+  });
   child.on('exit', (code) => {
+    if (atChild === child) atChild = undefined;
     text = text.trim();
     log(`-at ${path.basename(file)}:${line} → ${text || `exit ${code}`}`);
     if (code !== 0) {
       vscode.window.showWarningMessage(`mygo preview: ${text || 'that line is not inside a view function'}`);
       return;
     }
-    const viewName = text.replace('previewing ', '');
+    const viewName = text.replace('previewing ', '').replace(/\s*\([^)]*ms\)\s*$/, '');
     statusItem.text = `$(eye) ${viewName}`;
     if (panel) {
       panel.title = `mygo: ${viewName.split('/').pop()}`;
@@ -650,7 +739,7 @@ function stopPolling() {
 }
 
 async function pollOnce() {
-  const url = readSessionUrl();
+  const url = readSessionUrl(procRoot?.uri);
   if (!url) {
     statusItem.text = '$(debug-stop) mygo: stopped';
     statusItem.backgroundColor = undefined;
@@ -685,6 +774,7 @@ async function pollOnce() {
     }
   } catch {
     statusItem.text = '$(plug) mygo: offline';
+    statusItem.backgroundColor = undefined;
   }
 }
 

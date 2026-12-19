@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -140,51 +141,146 @@ func Run(opts Options) (*Stats, error) {
 
 func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
 
-// discoverSignals scans the analyzed packages for `x.field = ui.NewSignal(lit)`
-// assignments (constructor form of the v1 state) so views reading x.field
-// render live cells with the right initial value.
+// discoverSignals scans the analyzed packages for the constructor forms of
+// the v1 state, so views reading them render live cells with the right
+// initial value:
+//   - `x.field = ui.NewSignal(lit)` assignments → key "x.field"
+//   - `&App{page: ui.NewSignal(0), …}` — wherever it appears: a package var,
+//     or the composite literal a constructor returns → key "recv.field"
+//   - package-level `var clicks = ui.NewSignal(0)` → key "clicks"
 func (a *analyzer) discoverSignals() {
 	a.signals = map[string]string{}
+	record := func(key string, call *ast.CallExpr) {
+		init := "null"
+		if len(call.Args) == 1 {
+			if lit, ok := call.Args[0].(*ast.BasicLit); ok {
+				init = signalInit(lit)
+			}
+		}
+		a.signals[key] = init
+	}
 	for _, p := range a.pkgs {
 		for _, f := range p.Syntax {
-			ast.Inspect(f, func(n ast.Node) bool {
-				assign, ok := n.(*ast.AssignStmt)
-				if !ok || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 {
+			for _, d := range f.Decls {
+				// (a) assignments x.field = ui.NewSignal(lit), wherever they
+				// appear (a constructor body, an if-init) …
+				ast.Inspect(d, func(n ast.Node) bool {
+					assign, ok := n.(*ast.AssignStmt)
+					if !ok || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 {
+						return true
+					}
+					sel, ok := assign.Lhs[0].(*ast.SelectorExpr)
+					if !ok {
+						return true
+					}
+					recv, ok := sel.X.(*ast.Ident)
+					if !ok {
+						return true
+					}
+					call, ok := assign.Rhs[0].(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					if !isUISignalNew(call) {
+						return true
+					}
+					record(recv.Name+"."+sel.Sel.Name, call)
 					return true
-				}
-				sel, ok := assign.Lhs[0].(*ast.SelectorExpr)
-				if !ok {
+				})
+				// … and (b) every composite literal anywhere in the decl
+				// (a package var or the literal a constructor returns):
+				// &App{page: ui.NewSignal(0), …} → key "recv.field", plus the
+				// bare "field" alias: views read the field through whatever
+				// receiver name their method declares, which the AST scan
+				// cannot know; signalCell falls back to the bare-field key.
+				ast.Inspect(d, func(n ast.Node) bool {
+					lit, ok := n.(*ast.CompositeLit)
+					if !ok {
+						return true
+					}
+					recv := "a"
+					if unary, ok2 := lit.Type.(*ast.StarExpr); ok2 {
+						if id, ok3 := unary.X.(*ast.Ident); ok3 {
+							recv = strings.ToLower(id.Name[:1]) + id.Name[1:]
+						}
+					} else if id, ok2 := lit.Type.(*ast.Ident); ok2 {
+						recv = strings.ToLower(id.Name[:1]) + id.Name[1:]
+					}
+					for _, el := range lit.Elts {
+						kv, ok := el.(*ast.KeyValueExpr)
+						if !ok {
+							continue
+						}
+						key, _ := kv.Key.(*ast.Ident)
+						call, ok := kv.Value.(*ast.CallExpr)
+						if key == nil || !ok || !isUISignalNew(call) {
+							continue
+						}
+						record(recv+"."+key.Name, call)
+						record(key.Name, call)
+					}
 					return true
+				})
+				// (c) package-level `var clicks = ui.NewSignal(0)`: the
+				// signal variable itself, not a field of a struct.
+				gd, ok := d.(*ast.GenDecl)
+				if !ok || gd.Tok != token.VAR {
+					continue
 				}
-				recv, ok := sel.X.(*ast.Ident)
-				if !ok {
-					return true
-				}
-				call, ok := assign.Rhs[0].(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				csel, ok := call.Fun.(*ast.SelectorExpr)
-				if !ok || (csel.Sel.Name != "NewSignal" && csel.Sel.Name != "Signal") {
-					return true
-				}
-				if pkg, _ := csel.X.(*ast.Ident); pkg == nil || pkg.Name != "ui" {
-					return true
-				}
-				key := recv.Name + "." + sel.Sel.Name
-				init := "null"
-				if len(call.Args) == 1 {
-					if lit, ok := call.Args[0].(*ast.BasicLit); ok {
-						init = lit.Value
+				for _, spec := range gd.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for i, vsValue := range vs.Values {
+						if i >= len(vs.Names) {
+							break
+						}
+						if call, ok := vsValue.(*ast.CallExpr); ok && isUISignalNew(call) {
+							record(vs.Names[i].Name, call)
+						}
 					}
 				}
-				a.signals[key] = init
-				return true
-			})
+			}
 		}
 	}
 }
 
+// isUISignalNew reports whether the call is ui.NewSignal(...) / ui.Signal(...)
+// (either generation's spelling).
+func isUISignalNew(call *ast.CallExpr) bool {
+	csel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || (csel.Sel.Name != "NewSignal" && csel.Sel.Name != "Signal") {
+		return false
+	}
+	pkg, _ := csel.X.(*ast.Ident)
+	return pkg != nil && pkg.Name == "ui"
+}
+
+// signalInit normalizes a literal initializer into a JSON-safe value for the
+// page's data-state: string literals are unquoted and re-encoded with %q,
+// numerics pass through as-is. Raw source text (backtick raw strings, rune
+// literals like '0') is NOT valid JSON and would make the page's
+// JSON.parse throw, killing every live expression on the page.
+func signalInit(lit *ast.BasicLit) string {
+	switch lit.Kind {
+	case token.STRING:
+		s, err := strconv.Unquote(lit.Value)
+		if err != nil {
+			return "null"
+		}
+		return strconv.Quote(s)
+	case token.CHAR:
+		s, err := strconv.Unquote(lit.Value)
+		if err != nil || len(s) == 0 {
+			return "null"
+		}
+		return strconv.Quote(s)
+	case token.INT, token.FLOAT:
+		return lit.Value
+	}
+	return "null"
+}
 func sameDir(a, b string) bool {
 	ra, err1 := filepath.EvalSymlinks(a)
 	rb, err2 := filepath.EvalSymlinks(b)
