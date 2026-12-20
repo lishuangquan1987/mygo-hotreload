@@ -307,6 +307,11 @@ mygo-preview -list ./gallery            # 待实现
 | `-list` | CLI | 输出全部可预览视图 JSON（name/pkg/file/kind/isMain），插件做"文件→视图"映射 |
 | `Options.Views` | hostlib | 入口生成器注册的命名视图表（同模块全部包的函数视图 + 本包方法视图） |
 | `Options.NavFile` | hostlib | 导航记忆文件：`{"labels":[…],"view":"…"}`，消费一次（同 StateFile 语义） |
+| `/api/values` | POST | 设计值热更新：`{"epoch":<int64>,"values":[{"k":<key>,"kind":"string\|int\|uint\|float\|bool",…}]}`，`epoch` 不大于已应用值时返回 `{"ok":true,"stale":true}`；成功 `{"ok":true,"epoch":…,"count":N,"reloadMs":…}` |
+| `/api/events` | GET (SSE) | 宿主推送 `event: frame` / `event: wake`（重载、视图切换、主题/错误变化时）；页面据此立刻拉 `/frame.raw?since=`，不再等空闲轮询。`EventSource` 不可用时页面自动退回轮询 |
+| `/api/buffer` | POST | 扩展把未保存的 Go 缓冲 `{"file":"绝对路径","text":"全文"}` 交给工具后台预编译（经宿主转发到工具控制口）；预览宿主本身不编译 |
+| 工具控制口 `/buffer` | POST | 同上（由宿主 `/api/buffer` 转发）；schema 同上一行 |
+| `-hotvalues=false` | CLI | 关闭设计值字面量改写与对应热更新（对照/排查） |
 
 ### nav.json 的恢复顺序
 

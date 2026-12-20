@@ -382,7 +382,20 @@ async function loadProjects() {
 projSel.onchange = function () { if (projSel.value) location.href = projSel.value; };
 
 // ---- boot ------------------------------------------------------------------
-syncStats().then(function () { tick(); setInterval(syncStats, 1000); });
+// The host pushes a wake on reload / view switch / build errors over one
+// server-sent event stream, so the page fetches the new frame immediately
+// instead of waiting out its idle poll. EventSource reconnects by itself
+// after a host swap; if it is unavailable the polling loop still works.
+function connectEvents() {
+  if (!window.EventSource) return;
+  try {
+    var es = new EventSource('/api/events');
+    es.addEventListener('frame', function () { tick(); syncStats(); });
+    es.addEventListener('wake', function () { syncStats(); });
+    es.onerror = function () { /* browser retries; tick's backoff covers it */ };
+  } catch (e) { /* keep polling */ }
+}
+syncStats().then(function () { tick(); connectEvents(); setInterval(syncStats, 1000); });
 loadProjects();
 setInterval(loadProjects, 5000);
 window.addEventListener('resize', function () { /* CSS keeps it fitted */ });

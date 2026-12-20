@@ -26,9 +26,12 @@ import (
 
 // sourceWatcher reports .go changes under one project root.
 type sourceWatcher struct {
-	fsw   *fsnotify.Watcher
-	root  string
-	quiet time.Duration
+	fsw  *fsnotify.Watcher
+	root string
+	// quiet is the fallback poll interval; the debounce is adaptive and
+	// never waits longer than maxQuiet for a burst to settle.
+	quiet    time.Duration
+	maxQuiet time.Duration
 	// changed receives one value per debounced change burst; it has a buffer
 	// of one so a change that arrives while the supervisor is building is
 	// not lost, and not doubled either.
@@ -46,9 +49,15 @@ func newSourceWatcher(root string, interval time.Duration) (*sourceWatcher, erro
 	}
 	w := &sourceWatcher{
 		fsw: fsw, root: root, quiet: interval,
-		changed: make(chan string, 1),
-		roots:   map[string]bool{},
-		closed:  make(chan struct{}),
+		// A save is normally 1–3 writes a few ms apart. Waiting a full poll
+		// interval (150 ms) before even looking at the disk was most of the
+		// edit-to-visible latency for a one-save edit; settle in ~30 ms of
+		// silence instead, but never hold a continuous stream of writes
+		// longer than maxQuiet.
+		maxQuiet: 120 * time.Millisecond,
+		changed:  make(chan string, 1),
+		roots:    map[string]bool{},
+		closed:   make(chan struct{}),
 	}
 	w.addTree(root)
 	go w.loop()
@@ -113,10 +122,20 @@ func (w *sourceWatcher) loop() {
 		pending string
 		timer   *time.Timer
 		timerC  <-chan time.Time
+		burstAt time.Time
 	)
 	arm := func() {
+		quiet := 30 * time.Millisecond
+		// Debounce from the last write, but never stretch the wait for one
+		// burst (a long stream of writes, e.g. a generator) past maxQuiet.
+		if rem := w.maxQuiet - time.Since(burstAt); rem < quiet {
+			quiet = rem
+			if quiet < 5*time.Millisecond {
+				quiet = 5 * time.Millisecond
+			}
+		}
 		if timer == nil {
-			timer = time.NewTimer(w.quiet)
+			timer = time.NewTimer(quiet)
 			timerC = timer.C
 			return
 		}
@@ -126,7 +145,7 @@ func (w *sourceWatcher) loop() {
 			default:
 			}
 		}
-		timer.Reset(w.quiet)
+		timer.Reset(quiet)
 		timerC = timer.C
 	}
 	for {
@@ -152,6 +171,7 @@ func (w *sourceWatcher) loop() {
 			}
 			if pending == "" {
 				pending = filepath.Base(ev.Name)
+				burstAt = time.Now()
 			}
 			arm()
 

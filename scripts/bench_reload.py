@@ -2,10 +2,10 @@
 
     python scripts/bench_reload.py [project] [text|code|both]
 
-text  same-length literal edit: the in-place image patch path (Windows)
-code  a length-changing edit: must recompile
+text  a design-time literal edit: runtime value swap, no recompile
+code  a structural edit (new statement): must recompile
 
-The latency is read from the tool's own log line ("文字已就地替换" /
+The latency is read from the tool's own log line ("设计值已热更新" /
 "重建完成" / "视图已重建"), stamped against the moment the file was written.
 The tool, the edit and the assertion all run inside this one process on
 purpose: on Windows the tool must not outlive the command that started it, or
@@ -26,10 +26,15 @@ KIND = sys.argv[2] if len(sys.argv) > 2 else "both"
 DEMO = PROJECT / "samples" / "button" / "demo.go"
 SESSION = PROJECT / ".mygopreview" / "session.json"
 LOG = ROOT / ".tmp" / "bench.log"
-MARKERS = ("就地替换", "重建完成", "视图已重建")
+MARKERS = ("设计值已热更新", "就地替换", "重建完成", "视图已重建")
 OLD = 'ant.Button("保存", ant.Primary()'
-NEW_TEXT = 'ant.Button("储存", ant.Primary()'   # same byte length: patchable
-NEW_CODE = 'ant.Button("保存了", ant.Primary()'  # longer: must recompile
+NEW_TEXT = 'ant.Button("储存", ant.Primary()'   # literal edit: runtime value swap
+# A structural edit (new declaration before a demo func) forces a compile
+# through the normal watch path. Accept the v0 and v1 shapes of that function.
+CODE_PROBES = (
+    (b"func Basic(c *ui.Context) {", b"var __benchProbe = 1\n\nfunc Basic(c *ui.Context) {"),
+    (b"func Basic() {", b"var __benchProbe = 1\n\nfunc Basic() {"),
+)
 
 
 def session_url(timeout=90):
@@ -89,12 +94,18 @@ def main():
         time.sleep(1.5)
         for kind in (["text", "code"] if KIND == "both" else [KIND]):
             since = marker_count(LOG)
-            new = NEW_TEXT if kind == "text" else NEW_CODE
-            edited = original.replace(OLD.encode(), new.encode())
+            if kind == "text":
+                old, new = OLD.encode(), NEW_TEXT.encode()
+            else:
+                probe = next((p for p in CODE_PROBES if p[0] in original), None)
+                if probe is None:
+                    sys.exit(f"structural bench anchor not found in {DEMO}")
+                old, new = probe
+            edited = original.replace(old, new, 1)
             if edited == original:
-                sys.exit(f"the edit did not land: {OLD!r} not found in {DEMO}")
+                sys.exit(f"the edit did not land: {old!r} not found in {DEMO}")
             DEMO.write_bytes(edited)
-            if new.encode() not in DEMO.read_bytes():
+            if new not in DEMO.read_bytes():
                 sys.exit(f"the edit did not land on disk: expected {new!r} in {DEMO}")
             ms, line = wait_marker(LOG, since)
             if ms < 0:

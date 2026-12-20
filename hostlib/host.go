@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -148,6 +149,12 @@ type host struct {
 	// building is pushed by the tool while it recompiles: the page shows it so
 	// a slow link does not look like a dead button.
 	building bool
+	// valueEpoch is the last /api/values epoch applied to this process.
+	valueEpoch int64
+	// frameNotify wakes every connected /api/events stream when the frame
+	// may have changed (reload, view switch, theme). Buffered one: a slow
+	// reader never blocks the producer, and one pending wake is enough.
+	frameNotify chan struct{}
 
 	// frameID counts distinct frames served; lastPix is the RGBA of the last
 	// one, so an idle or unchanged UI costs a memcmp instead of a PNG encode.
@@ -189,7 +196,8 @@ func Serve(o Options) error {
 	restoreState(o)
 	nav := popNavLog(o.NavFile)
 
-	hp := &host{w: o.Width, h: o.Height, scale: 1, opt: o, started: time.Now(), appW: o.Width, appH: o.Height, maxW: o.Width, maxH: o.Height}
+	hp := &host{w: o.Width, h: o.Height, scale: 1, opt: o, started: time.Now(), appW: o.Width, appH: o.Height, maxW: o.Width, maxH: o.Height,
+		frameNotify: make(chan struct{}, 1)}
 	hp.views = o.Views
 	t0 := time.Now()
 	tt, err := newTester(o.View, o.Width, o.Height)
@@ -269,6 +277,39 @@ func Serve(o Options) error {
 		rw.Header().Set("X-W", strconv.Itoa(w))
 		rw.Header().Set("X-H", strconv.Itoa(h))
 		rw.Write(buf)
+	})
+	// /api/events is a server-sent event stream: the page holds one open
+	// request and fetches the next frame the moment the host says one may
+	// exist, instead of waiting for its idle poll interval. Reload, a view
+	// switch and theme changes all wake it; user input already triggers an
+	// immediate frame fetch in the page's own pump.
+	mux.HandleFunc("/api/events", func(rw http.ResponseWriter, r *http.Request) {
+		fl, ok := rw.(http.Flusher)
+		if !ok {
+			http.Error(rw, "streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		rw.Header().Set("Content-Type", "text/event-stream")
+		rw.Header().Set("Cache-Control", "no-store")
+		rw.Header().Set("Connection", "keep-alive")
+		// Tell the page to look right away when the stream opens (a new
+		// host after a rebuild may already have a frame waiting).
+		fmt.Fprint(rw, "event: wake\ndata: {}\n\n")
+		fl.Flush()
+		keep := time.NewTicker(15 * time.Second)
+		defer keep.Stop()
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-hp.frameNotify:
+				fmt.Fprint(rw, "event: frame\ndata: {}\n\n")
+				fl.Flush()
+			case <-keep.C:
+				fmt.Fprint(rw, ": keepalive\n\n")
+				fl.Flush()
+			}
+		}
 	})
 	mux.HandleFunc("/api/input", func(rw http.ResponseWriter, r *http.Request) {
 		var in input
@@ -356,6 +397,42 @@ func Serve(o Options) error {
 		}
 		fmt.Fprintf(rw, `{"ok":true,"bytes":%d}`, len(b))
 	})
+	// /api/values replaces the runtime values of instrumented design-time
+	// literals and rebuilds the view tree in place. The tool sends the full
+	// table for the current source snapshot; unknown keys stay at their
+	// compiled-in defaults. Epoch makes requests idempotent under retries and
+	// rejects stale ones: only a strictly newer epoch is applied.
+	mux.HandleFunc("/api/values", func(rw http.ResponseWriter, r *http.Request) {
+		if !postOnly(rw, r) {
+			return
+		}
+		var in struct {
+			Epoch  int64   `json:"epoch"`
+			Values []Value `json:"values"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			http.Error(rw, err.Error(), 400)
+			return
+		}
+		hp.mu.Lock()
+		if in.Epoch <= hp.valueEpoch {
+			epoch := hp.valueEpoch
+			hp.mu.Unlock()
+			rw.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(rw, `{"ok":true,"stale":true,"epoch":%d}`, epoch)
+			return
+		}
+		applyValues(in.Values)
+		hp.valueEpoch = in.Epoch
+		hp.mu.Unlock()
+		d, errMsg := hp.reload()
+		rw.Header().Set("Content-Type", "application/json")
+		if errMsg != "" {
+			fmt.Fprintf(rw, `{"ok":false,"reason":%q,"reloadMs":%.2f}`, errMsg, float64(d.Microseconds())/1000)
+			return
+		}
+		fmt.Fprintf(rw, `{"ok":true,"epoch":%d,"count":%d,"reloadMs":%.2f}`, in.Epoch, len(in.Values), float64(d.Microseconds())/1000)
+	})
 	// /api/patchtext rewrites a changed string literal in this process and
 	// repaints: the "changed one label" case needs no recompile at all.
 	mux.HandleFunc("/api/patchtext", func(rw http.ResponseWriter, r *http.Request) {
@@ -398,6 +475,31 @@ func Serve(o Options) error {
 			fmt.Fprintf(rw, `{"ok":false,"reason":%q}`, fmt.Sprintf("the tool answered HTTP %d", resp.StatusCode))
 			return
 		}
+		fmt.Fprint(rw, `{"ok":true}`)
+	})
+	// /api/buffer forwards an unsaved editor buffer to the tool, which may
+	// speculatively prebuild it so the save is instant. The host itself never
+	// compiles; without a control channel this is a quiet no-op.
+	mux.HandleFunc("/api/buffer", func(rw http.ResponseWriter, r *http.Request) {
+		if !postOnly(rw, r) {
+			return
+		}
+		rw.Header().Set("Content-Type", "application/json")
+		if o.ControlURL == "" {
+			fmt.Fprint(rw, `{"ok":false,"reason":"no control channel"}`)
+			return
+		}
+		body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+		if err != nil {
+			http.Error(rw, err.Error(), 400)
+			return
+		}
+		resp, err := httpClient.Post(strings.TrimSuffix(o.ControlURL, "/")+"/buffer", "application/json", bytes.NewReader(body))
+		if err != nil {
+			fmt.Fprintf(rw, `{"ok":false,"reason":%q}`, err.Error())
+			return
+		}
+		resp.Body.Close()
 		fmt.Fprint(rw, `{"ok":true}`)
 	})
 	// /api/building is pushed by the tool: true while it compiles.
@@ -503,6 +605,7 @@ func Serve(o Options) error {
 		hp.mu.Lock()
 		hp.buildErr = in.Err
 		hp.mu.Unlock()
+		hp.notifyFrame()
 		rw.Header().Set("Content-Type", "application/json")
 		rw.Write([]byte(`{"ok":true}`))
 	})
@@ -757,7 +860,17 @@ func (hp *host) reload() (time.Duration, string) {
 	hp.resetFrame()
 	hp.lastReload = time.Since(t0)
 	hp.reloads++
+	hp.notifyFrame()
 	return hp.lastReload, ""
+}
+
+// notifyFrame wakes connected event streams; safe with no listeners or
+// with a listener that has not drained its previous wake yet.
+func (hp *host) notifyFrame() {
+	select {
+	case hp.frameNotify <- struct{}{}:
+	default:
+	}
 }
 
 // switchView rebuilds the view tree around a different view function: the
@@ -787,6 +900,7 @@ func (hp *host) switchView(v any) (time.Duration, string) {
 	old.Close()
 	hp.fitToContent()
 	hp.resetFrame()
+	hp.notifyFrame()
 	return time.Since(t0), ""
 }
 
@@ -917,6 +1031,7 @@ func (hp *host) restoreAppView() (time.Duration, string) {
 	old.Close()
 	hp.w, hp.h = hp.appW, hp.appH
 	hp.resetFrame()
+	hp.notifyFrame()
 	return time.Since(t0), ""
 }
 

@@ -47,13 +47,30 @@ hostlib            预览宿主：ui.Tester 内存渲染 → RGBA/PNG → 浏览
 - 目标项目**零改动**：生成物全在 `<项目>/.mygopreview/`，靠 `go build -overlay` + `-modfile` 生效。
 - 宿主**版本无关**：`hostlib/host.go` 只依赖 `tester` 接口；mygo v0.x / v1.x 各有一份 driver，vendor 时按 `ui.NewTester` 的签名选。
 
-### 2.2 三档重载语义
+### 2.2 重载语义（四档）
 
 | 档位 | 触发条件 | 做法 | 实测 |
 |---|---|---|---|
 | 样式 | theme.json 变化 | 宿主原地重建视图树，信号不丢 | 31–56 ms |
-| 文字 | 唯一变化是一个**同字节长度**的字符串字面量 | 在运行中进程的镜像里改写（`WriteProcessMemory`），不编译不重启 | **0.4 s** 端到端（进程内 44 ms，51 处） |
-| 代码 | 其它任何改动 | 重编译、换进程；重编译前 dump 状态，新宿主启动时交还 | **2.3 s** 编译 + 60–80 ms 换进程 |
+| 设计值 | 唯一变化是**已改写的安全字面量**：字符串（任意长度）、整型/浮点数字面量、布尔字面量（直接实参、复合字面量值、赋值右值、返回值；常量上下文与 `len/cap/min/max/unsafe` 等需要编译期常量的调用不动） | 保存时比较前后两份源文件的词法流（跳过注释）：差异全在站点清单里 → 把新值表 `POST /api/values` 给运行中的宿主，宿主原地重建视图树（`host.Reload`），不编译不重启 | **0.2–0.5 s** 端到端（工具日志里值更新 4–26 ms；Gallery 6737 站点，v1app 29 站点） |
+| 注释 | 只有注释/空白变化 | 词法流一致：记下快照，不重载 | 几毫秒，无网络调用 |
+| 代码 | 其它任何改动 | 重编译、换进程；重编译前 dump 状态，新宿主启动时交还。编辑器扩展把**未保存缓冲**提前 `POST /api/buffer`，工具在后台编到 `prebuild/` 缓存；保存命中缓存直接换宿主 | Gallery 全量结构改动 5–6 s；预编译命中：保存→新宿主可见 **~1 s** |
+
+**设计值热更新的实现（`cmd/mygo-preview/instrument.go` + `hostlib/values.go`）**
+
+- 编译前对目标项目自己的包做一次 `go/types` 检查（`go list -export` 提供依赖的导出数据，包间并行），把安全的字面量改写成 `host.PV*(key, 默认值)` 查询，每个包注入一个 `zz_preview_values.go` 帮助文件；全部走 `-overlay`，**不写目标项目文件**。
+- 站点 key 是 `(文件, 词法 token 下标)` 的哈希，不是全局序号：改一个文件不会重排其它文件的站点，overlay 内容稳定，Go 构建缓存不会因无关编辑整体失效。
+- 保存时先试设计值路径：把旧/新源文件各扫一遍词法流（忽略注释与空白），长度相同且差异都落在清单站点上、新字面量也通过类型/范围检查 → 合法热更新；否则退回下面的编译路径。不安全的站点（包级 `const/var`、`switch case` 常量、类型书写处的数组长度、dot-import 文件）不动，改动它们本来就会走编译。
+- 宿主用原子值表 `atomic.Pointer[valueSnapshot]`：`applyValues` 合并后 `reload()`；`/api/values` 带 `epoch`，旧 epoch 幂等拒绝。虚值不跨进程，新宿主从重新编译的默认值出发。
+- **失败静默回退**：`/api/values` 出错、词法分析失败、类型检查拒绝（如包内暂有语法错误）都走原编译路径；改写后的构建若失败，会立即**不带改写再编译一次**，成功则保持纯编译直到源码再次变化。编译器真实诊断仍原样显示（`buildErr` + 旧宿主继续服务）。
+- `-hotvalues=false` 关闭全部改写，用于对照构建/排查。
+
+**编辑器预编译（`cmd/mygo-preview/prebuild.go` + 扩展 `prebuildUnsaved`）**
+
+- 扩展监听 `onDidChangeTextDocument`/`onDidOpenTextDocument`，500 ms 防抖后把**磁盘内容不同的缓冲区** `POST` 到宿主 `/api/buffer`（转发到工具控制口）；保存时取消待发的 offer。
+- 工具用独立 clone 的 `gen` 把缓冲覆盖在内存里（不写盘），在 `prebuild/` 下写自己的 overlay 并 `go build` 到 `prebuild/cache-<stamp>.exe`；`stamp` 是源码指纹（归一化行尾）。后台编译按源码代次 `preEpoch` 去重，构建中源码被保存/替换则丢弃结果；最多保留 4 份缓存并清理旧的。
+- 保存路径看到缓存命中（stamp 一致）就直接安装缓存 exe，并把对应 manifest/overlay 交给运行中的宿主，之后的字面量热更新照常工作；缓存被消费即删除。未保存的错误构建不提示、不影响状态栏。
+- 保存/停止时清理，`.mygopreview/` 之外的磁盘内容不变。
 
 ### 2.3 这轮修了什么（为什么"同长文字"以前要走 3.2 s）
 
@@ -93,6 +110,8 @@ hostlib            预览宿主：ui.Tester 内存渲染 → RGBA/PNG → 浏览
 python scripts/sh.py scripts/verify-compat.sh    # v0.x / v1.x 方法视图 / v1.x 函数视图，三套全过
 python scripts/sh.py scripts/verify-interact.sh  # 一次点击只加一次、hover 重绘、空闲不刷帧、滚轮
 node scripts/verify-browser.mjs --fresh          # 真浏览器 CDP：hover 变色、点击导航、滚轮、键盘
+python scripts/verify-hotvalues.py               # 设计值热更新：文字/颜色/数字/注释/结构/报错保留/崩溃恢复
+python scripts/verify-prebuild.py                # 未保存缓冲预编译 → 保存命中缓存 → 丢弃不重载
 python scripts/bench_reload.py ../mygo-antdesign both
 ```
 

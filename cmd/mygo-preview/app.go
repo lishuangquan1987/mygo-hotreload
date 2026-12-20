@@ -63,6 +63,34 @@ type gen struct {
 	child     *exec.Cmd
 	childGone chan struct{}
 	parentEnd *os.File
+
+	// baseOverlay is the generated entry/main overlay before literal
+	// instrumentation. instOverlay adds the instrumented copies and helper
+	// files; manifest describes them (see instrument.go). Guarded by srcMu:
+	// the prebuilder snapshots them on its own goroutine.
+	srcMu           sync.Mutex
+	baseOverlay     map[string]string
+	instOverlay     map[string]string
+	transformedMain string
+	manifest        map[string]fileSites
+	instrumented    bool
+	instStamp       string
+	// noValues mirrors config.noValues for the supervisor loop.
+	noValues bool
+	// lastMainOut and lastEntry are the generated files' last written bytes:
+	// unchanged content is not rewritten (keeps Go build cache hits).
+	lastMainOut []byte
+	lastEntry   []byte
+	// pre is the editor-driven speculative build cache (see prebuild.go).
+	// preEpoch changes whenever the saved sources or base overlay change:
+	// a speculative build started against an older epoch is discarded
+	// instead of being installed for a save that has already moved on.
+	pre      *prebuildState
+	preEpoch int64
+	// bufOverride makes a speculative clone read what-if buffer content
+	// instead of what is on disk; buildOut redirects its output exe.
+	bufOverride map[string][]byte
+	buildOut    string
 }
 
 // overlayJSON is the go build -overlay payload.
@@ -125,13 +153,19 @@ func (g *gen) setupApp(cfg *config, p *project) error {
 	if err != nil {
 		return err
 	}
+	mainDst := filepath.Join(g.dir, "app", "main_preview.go.txt")
 	out, info, err := transformMain(src, p.mainFile)
 	if err != nil {
 		return fmt.Errorf("rewrite %s: %w", filepath.Base(p.mainFile), err)
 	}
-	mainDst := filepath.Join(g.dir, "app", "main_preview.go.txt")
-	if err := os.WriteFile(mainDst, out, 0o644); err != nil {
-		return err
+	// The transformed copy depends only on main.go: rewriting it every round
+	// changes the overlay's content hash and can invalidate the Go build
+	// cache entry for the main package on an unrelated edit.
+	if !bytes.Equal(out, g.lastMainOut) {
+		if err := os.WriteFile(mainDst, out, 0o644); err != nil {
+			return err
+		}
+		g.lastMainOut = append(g.lastMainOut[:0], out...)
 	}
 	cfg.mainInfo = info
 	if info.Width > 0 && !cfg.sizeSet {
@@ -148,13 +182,22 @@ func (g *gen) setupApp(cfg *config, p *project) error {
 	}
 
 	entryDst := filepath.Join(g.dir, "app", "entry.go.txt")
-	if err := os.WriteFile(entryDst, g.appEntry(cfg, p), 0o644); err != nil {
-		return err
+	entry := g.appEntry(cfg, p)
+	if !bytes.Equal(entry, g.lastEntry) {
+		if err := os.WriteFile(entryDst, entry, 0o644); err != nil {
+			return err
+		}
+		g.lastEntry = append(g.lastEntry[:0], entry...)
 	}
 	ov := overlayJSON{Replace: map[string]string{
 		p.mainFile: mainDst,
 		filepath.Join(p.pkgDir, "zz_preview_entry.go"): entryDst,
 	}}
+	g.srcMu.Lock()
+	g.baseOverlay = ov.Replace
+	g.transformedMain = p.mainFile
+	g.preEpoch++
+	g.srcMu.Unlock()
 	b, err := json.MarshalIndent(ov, "", "  ")
 	if err != nil {
 		return err
@@ -181,13 +224,48 @@ func (g *gen) setupLib(cfg *config, p *project) error {
 	if err := os.WriteFile(g.overlay, []byte(`{"Replace":{}}`), 0o644); err != nil {
 		return err
 	}
+	g.baseOverlay = map[string]string{}
+	g.transformedMain = ""
 	src := g.libEntry(cfg, p)
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), src, 0o644); err != nil {
 		return err
 	}
 	g.target = "./.mygopreview/lib"
 	g.views = p.allViews(p.parsed)
+	g.instOverlay = nil
+	g.manifest = nil
+	g.instrumented = false
+	g.instStamp = ""
 	return nil
+}
+
+// rewriteEntry regenerates the app-mode entry once the OS has assigned the
+// real listen address on first start. Without this every later rebuild
+// would regenerate the entry with the original cfg.addr (often port 0 on a
+// reused preview), bind a fresh random port, and leave the open page and
+// the speculative prebuild cache pointing at the old one.
+func (g *gen) rewriteEntry(cfg *config) error {
+	if g.transformedMain == "" || g.proj == nil || !g.proj.isMain {
+		return nil
+	}
+	entry := g.appEntry(cfg, g.proj)
+	if bytes.Equal(entry, g.lastEntry) {
+		return nil
+	}
+	entryDst := filepath.Join(g.dir, "app", "entry.go.txt")
+	if err := os.WriteFile(entryDst, entry, 0o644); err != nil {
+		return err
+	}
+	g.lastEntry = append(g.lastEntry[:0], entry...)
+	g.srcMu.Lock()
+	g.preEpoch++
+	g.srcMu.Unlock()
+	// Keep the overlay in sync with the regenerated entry.
+	replace := g.instOverlay
+	if replace == nil {
+		replace = g.baseOverlay
+	}
+	return g.writeOverlay(replace)
 }
 
 // viewExpr is the expression that produces the app's root view, plus the
@@ -389,6 +467,9 @@ func (g *gen) build() (next, out string, err error) {
 	// directory (scanned by antivirus, and holding a running preview.exe) is
 	// only touched by our own copy with retries.
 	next = filepath.Join(os.TempDir(), "mygo-preview-build", fmt.Sprintf("build-%d.exe", time.Now().UnixNano()))
+	if g.buildOut != "" {
+		next = g.buildOut
+	}
 	os.MkdirAll(filepath.Dir(next), 0o755)
 	// -buildvcs=false: the preview is not a release artefact, and stamping
 	// vcs.revision/modified into every rebuild costs three git invocations
@@ -532,6 +613,11 @@ func runApp(cfg *config, p *project) error {
 func (g *gen) supervise(cfg *config) error {
 	g.watchInterrupts()
 	cfg.control = g.startControl()
+	g.noValues = cfg.noValues
+	if g.pre == nil {
+		g.pre = newPrebuildState()
+		defer g.stopPrebuild()
+	}
 	g.built = snapshot(watchFiles(g.root))
 	// Prefer change events over clock-based polling: an in-place overwrite of
 	// the same length may not move LastWriteTime on NTFS, which is precisely the
@@ -584,6 +670,10 @@ func (g *gen) supervise(cfg *config) error {
 			// Asked to refresh, but no Go file changed: rebuild the view tree
 			// inside the running host. Milliseconds, and state survives.
 			if d, err := reloadHost(cfg); err == nil {
+				// The sources now match the last good build again: a
+				// stale compile error from an intermediate broken save
+				// must not stay in the banner.
+				pushBuildErr(cfg.baseURL(), "")
 				fmt.Printf("%s  视图已重建 %v（源码未变，未重新编译）\n", g.tag, d.Round(time.Millisecond))
 				continue
 			} else if os.Getenv("MYGO_PREVIEW_VERBOSE") != "" {
@@ -592,12 +682,39 @@ func (g *gen) supervise(cfg *config) error {
 			// fall through to the recompile path below
 		}
 
+		// A design-time literal changed (any length text, colour string,
+		// number, boolean): swap the value table in the running host. No
+		// compile, no restart, and the view tree (state) survives. For
+		// unmapped files (e.g. comments only) this is a plain no-op.
+		if !first && alive && g.instrumented && g.instOverlay != nil {
+			if updates, changed, ok := g.valueOnlyChanges(); ok {
+				if !changed {
+					g.rememberSources()
+					fmt.Printf("%s  仅注释或空白变化，无需编译\n", g.tag)
+					continue
+				}
+				// Snapshot what the table describes BEFORE telling the host:
+				// a save that lands while the request is in flight must stay
+				// a change for the next round, not be swallowed by a
+				// rememberSources taken after the response.
+				srcNow := g.sourcesSnapshot()
+				if d, n, err := applyValues(cfg, updates); err == nil {
+					g.rememberApplied(srcNow)
+					fmt.Printf("%s  设计值已热更新（%d 处）%v，未重编译\n", g.tag, n, d.Round(time.Millisecond))
+					continue
+				} else if os.Getenv("MYGO_PREVIEW_VERBOSE") != "" {
+					fmt.Printf("%s  值热更新失败，改走重编译：%v\n", g.tag, err)
+				}
+			}
+		}
+
 		// A changed string literal of the same length is written straight into
 		// the running image: no compile, no restart, state intact.
 		if !first && alive {
 			if oldText, newText, ok := g.textOnlyChange(); ok {
+				srcNow := g.sourcesSnapshot()
 				if n, d, err := patchText(cfg, oldText, newText); err == nil {
-					g.rememberSources()
+					g.rememberApplied(srcNow)
 					fmt.Printf("%s  文字已就地替换「%s」→「%s」%v（%d 处，未重编译）\n", g.tag, oldText, newText, d.Round(time.Millisecond), n)
 					continue
 				} else if os.Getenv("MYGO_PREVIEW_VERBOSE") != "" {
@@ -608,9 +725,69 @@ func (g *gen) supervise(cfg *config) error {
 			}
 		}
 
+		// Literal instrumentation before a compile: rewrite safe design-time
+		// literals into runtime lookups and keep the manifest the hot path
+		// compares against. A project this cannot analyze still builds
+		// unchanged. This runs only on the compile path, never on the fast
+		// value/comment paths above.
+		// An editor prebuild that matches the saved sources exactly already
+		// holds the compiled exe and the instrumented overlay: reuse both and
+		// skip the whole compile. (Only on real changes and when hot values
+		// are enabled, which is what the prebuilder produces.)
+		usePrebuild := !first && !g.noValues
+		var pre *prebuildEntry
+		if usePrebuild {
+			if pre = g.lookupPrebuild(); pre != nil {
+				g.instOverlay, g.manifest, g.instrumented = pre.overlay, pre.manifest, pre.instrumented
+				_ = g.writeOverlay(g.instOverlay)
+				verbosef("values: prebuild cache hit, skipping compile")
+			}
+		}
+		if pre == nil {
+			if !g.noValues {
+				if err := g.instrument(cfg); err != nil {
+					g.instOverlay = nil
+					g.manifest = nil
+					g.instrumented = false
+					_ = g.writeOverlay(g.baseOverlay)
+				}
+			} else {
+				g.instOverlay = nil
+				g.manifest = nil
+				g.instrumented = false
+				g.instStamp = ""
+				_ = g.writeOverlay(g.baseOverlay)
+			}
+		}
+
 		pushBuilding(cfg, true)
 		t0 := time.Now()
-		built, out, err := g.build()
+		var built, out string
+		var err error
+		if pre != nil {
+			built = pre.exe
+		} else {
+			built, out, err = g.build()
+		}
+		// A build failure on instrumented code may be the instrumenter's
+		// fault (an unusual construct the type-checker allowed but the
+		// compiler rejects). Retry the same sources uninstrumented before
+		// reporting; if that compiles, remember the source stamp and stay
+		// plain until the sources change.
+		if err != nil && g.instrumented && !g.noValues && pre == nil {
+			verbosef("values: instrumented build failed, retrying uninstrumented: %v", err)
+			g.instOverlay = nil
+			g.manifest = nil
+			g.instrumented = false
+			if werr := g.writeOverlay(g.baseOverlay); werr == nil {
+				if b2, out2, err2 := g.build(); err2 == nil {
+					built, out, err = b2, out2, nil
+				} else {
+					out = out + "\n" + out2
+					err = err2
+				}
+			}
+		}
 		if err != nil {
 			if strings.TrimSpace(out) == "" {
 				out = err.Error() // the command failed before it printed anything
@@ -632,6 +809,14 @@ func (g *gen) supervise(cfg *config) error {
 			return err
 		}
 		swapCost := time.Since(tail)
+		g.srcMu.Lock()
+		g.preEpoch++
+		g.srcMu.Unlock()
+		if pre != nil {
+			// The cache entry has been moved into place: forget it so the
+			// same stamp is never installed twice.
+			g.dropPrebuild(pre.stamp)
+		}
 		// A session file left by a previous run would be mistaken for this one.
 		os.Remove(g.session)
 		cmd := exec.Command(g.exe)
@@ -684,6 +869,13 @@ func (g *gen) supervise(cfg *config) error {
 				// Reuse the port the OS handed out, so a rebuild does not move
 				// the page the browser (or an editor webview) already shows.
 				cfg.addr = strings.TrimSuffix(strings.TrimPrefix(u, "http://"), "/")
+				// The generated entry was written before the OS assigned the
+				// port. Rewrite it now with the real address: every rebuild
+				// (and every speculative prebuild) then binds the same port
+				// the browser already holds, instead of a fresh random one.
+				if err := g.rewriteEntry(cfg); err != nil {
+					verbosef("entry rewrite after start: %v", err)
+				}
 				fmt.Printf("\n  %s预览地址  %s\n", g.tag, u)
 				if cfg.tag == "" {
 					fmt.Printf("  改动即生效；关闭这个窗口（Ctrl+C）预览就停止。\n\n")
@@ -818,14 +1010,27 @@ func (g *gen) sourcesChanged() bool {
 // one-word edit can be patched into the running image instead of recompiling
 // even when its modification time did not move.
 func (g *gen) rememberSources() {
+	g.rememberApplied(g.sourcesSnapshot())
+}
+
+// sourcesSnapshot reads every watched source now.
+func (g *gen) sourcesSnapshot() map[string][]byte {
 	files := watchFiles(g.root)
-	g.built = snapshot(files)
-	g.content = make(map[string][]byte, len(files))
+	content := make(map[string][]byte, len(files))
 	for _, f := range files {
 		if b, err := os.ReadFile(f); err == nil {
-			g.content[f] = b
+			content[f] = b
 		}
 	}
+	return content
+}
+
+// rememberApplied records a snapshot whose change was applied (or compiled):
+// its stamps and its content, so the next comparison starts from it.
+func (g *gen) rememberApplied(content map[string][]byte) {
+	g.content = content
+	files := watchFiles(g.root)
+	g.built = snapshot(files)
 }
 
 // readFileOrNil is os.ReadFile without the error handling noise.
@@ -856,6 +1061,24 @@ func (g *gen) startControl() string {
 		case g.wake <- struct{}{}:
 		default:
 		}
+		rw.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(rw, `{"ok":true}`)
+	})
+	// /buffer receives unsaved editor buffer text from the extension. A
+	// speculative build is scheduled onto a temporary clone; nothing is
+	// compiled into or written under the user's source tree.
+	mux.HandleFunc("/buffer", func(rw http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+		if err != nil {
+			http.Error(rw, err.Error(), 400)
+			return
+		}
+		file, text, err := parseBufferRequest(body)
+		if err != nil {
+			http.Error(rw, err.Error(), 400)
+			return
+		}
+		g.offerBuffer(file, text)
 		rw.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(rw, `{"ok":true}`)
 	})
@@ -980,6 +1203,38 @@ func patchText(cfg *config, oldText, newText string) (int, time.Duration, error)
 		return 0, 0, fmt.Errorf("%s", out.Reason)
 	}
 	return out.Patched, time.Duration(out.ReloadMS * float64(time.Millisecond)), nil
+}
+
+// applyValues sends a new runtime value table to the running host and
+// reports how many values it applied and the in-host view rebuild time.
+func applyValues(cfg *config, updates []valueUpdate) (time.Duration, int, error) {
+	if cfg.getURL() == "" {
+		return 0, 0, fmt.Errorf("no running host")
+	}
+	epoch := time.Now().UnixNano()
+	body, _ := json.Marshal(map[string]any{
+		"epoch":  epoch,
+		"values": updates,
+	})
+	resp, err := httpClient.Post(strings.TrimSuffix(cfg.baseURL(), "/")+"/api/values", "application/json", bytes.NewReader(body))
+	if err != nil {
+		return 0, 0, err
+	}
+	defer resp.Body.Close()
+	var out struct {
+		OK       bool    `json:"ok"`
+		Stale    bool    `json:"stale"`
+		Count    int     `json:"count"`
+		ReloadMS float64 `json:"reloadMs"`
+		Reason   string  `json:"reason"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return 0, 0, err
+	}
+	if !out.OK {
+		return 0, 0, fmt.Errorf("%s", out.Reason)
+	}
+	return time.Duration(out.ReloadMS * float64(time.Millisecond)), out.Count, nil
 }
 
 // reloadHost asks the running host to rebuild the view tree in place.

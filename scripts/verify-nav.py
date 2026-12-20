@@ -2,7 +2,7 @@
 
 1. start the preview
 2. click a sidebar label (recorded into the host's nav log)
-3. edit a string literal (length-changing, so a recompile happens)
+3. make a structural edit (new package-level var, so a recompile happens)
 4. after the rebuild, assert the new host actually returned to the original
    view (via /api/stats), with the tool's navlog/replay log lines as diagnostics
 """
@@ -41,7 +41,10 @@ def main():
     for f in (SESSION, NAV):
         Path(f).unlink(missing_ok=True)
     env = dict(os.environ, MYGO_PREVIEW_VERBOSE="1")
-    proc = subprocess.Popen([str(TOOL), "-open=false", "-addr", "127.0.0.1:5180", str(PROJECT)],
+    # Port 0 lets the OS pick a free port: 5180 can be inside a Windows
+    # excluded-port range on machines with Hyper-V/WSL enabled, and the URL
+    # is read back from session.json anyway.
+    proc = subprocess.Popen([str(TOOL), "-open=false", "-addr", "127.0.0.1:0", str(PROJECT)],
                             cwd=ROOT, env=env, stdout=open(LOG, "ab"), stderr=open(ERR, "ab"))
     try:
         t0 = time.time(); url = None
@@ -66,12 +69,14 @@ def main():
         assert nav["labels"], "host did not record the click"
         before_view = api(url, "/api/stats").get("view", "")
         print("view before the edit:", repr(before_view))
-        # 2. edit (length-changing): forces a recompile
+        # 2. structural edit: forces a recompile. (A changed string literal
+        #    is now a design-value hot update and does NOT recompile, which
+        #    would never exercise the nav-log hand-over this test checks.)
         orig = DEMO.read_bytes()
-        a = 'ant.Button("保存", ant.Primary()'.encode()
-        b = 'ant.Button("保存了", ant.Primary()'.encode()
+        a = b'func Demo() samples.WidgetDemo {'
+        b = b'var __navMemoryProbe = 1\n\nfunc Demo() samples.WidgetDemo {'
         assert a in orig, "pattern not found in demo.go"
-        DEMO.write_bytes(orig.replace(a, b))
+        DEMO.write_bytes(orig.replace(a, b, 1))
         assert b in DEMO.read_bytes(), "edit did not land on disk"
         print("edit landed on disk; waiting for the rebuild")
         # Since-edit counter (like bench_reload): markers printed before the
@@ -97,10 +102,16 @@ def main():
         for l in LOG.read_text("utf-8", errors="replace").splitlines():
             if "navlog" in l: print("  ", l.strip())
         print("--- host replay ---")
-        for l in ERR.read_text("utf-8", errors="replace").splitlines():
-            if "nav" in l.lower() and "replay" in l.lower(): print("  ", l.strip())
+        replayed = False
+        for l in (LOG.read_text("utf-8", errors="replace") + "\n" + ERR.read_text("utf-8", errors="replace")).splitlines():
+            if "nav" in l.lower() and "replay" in l.lower():
+                print("  ", l.strip())
+                replayed = True
         navfile = NAV.exists()
         print("nav.json still present (should be consumed):", navfile)
+        assert rebuilt, "structural edit did not rebuild (recompile path not exercised)"
+        assert replayed, "new host did not replay the navigation log"
+        assert not navfile, "nav.json was not consumed by the new host"
         # The point of the whole test: the new host is back on the view the
         # click navigated to. /api/stats.view is the exact path (named-view
         # restore); the label replay logs "back on the view you were editing".
@@ -117,6 +128,7 @@ def main():
             assert "replay" in log_text.lower() or "navlog" in log_text.lower(), (
                 "no named view to compare and no navlog/replay evidence in the logs")
             print("label-replay path: replay evidence present in the logs")
+        print("OK: navigation memory survived the rebuild")
         # 3. restore
         DEMO.write_bytes(orig)
         time.sleep(1)

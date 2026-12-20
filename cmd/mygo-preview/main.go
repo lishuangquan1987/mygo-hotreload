@@ -78,6 +78,8 @@ type config struct {
 	registry string
 	// tag prefixes log lines when several projects are previewed at once.
 	tag string
+	// noValues disables literal instrumentation (-hotvalues=false).
+	noValues bool
 }
 
 // urlMu guards config.url: the workspace opener goroutine (runWorkspace)
@@ -119,6 +121,7 @@ func main() {
 	flag.StringVar(&cfg.theme, "theme", "", "theme/config file to watch for in-place hot rebuilds (relative to the project)")
 	flag.StringVar(&cfg.hostPkg, "hostlib", hostPkgDefault, "host package path (kept in the generated modfile)")
 	flag.BoolVar(&cfg.open, "open", true, "open the browser automatically")
+	flag.BoolVar(&noValuesFlag, "hotvalues", true, "rewrite safe literals for runtime value swaps (disable to compare builds)")
 	flag.StringVar(&cfg.shots, "shots", "", "capture a PNG per page into this dir after startup")
 	flag.StringVar(&cfg.pages, "pages", "", "comma-separated labels to click for -shots (e.g. \"Button,Card\")")
 	flag.Float64Var(&widthFlag, "w", 0, "window width in DIPs (default: the app's WindowOptions)")
@@ -128,6 +131,7 @@ func main() {
 	flag.StringVar(&atFile, "at", "", "`at FILE LINE`: switch the running preview to the view containing that line")
 	flag.IntVar(&atLine, "line", 0, "the line for -at")
 	flag.Parse()
+	cfg.noValues = !noValuesFlag
 
 	// `mygo-preview -at FILE -line N`: the editor's cursor sits inside some
 	// view function; resolve which one and switch the running preview to it.
@@ -327,9 +331,10 @@ func registryDir() string {
 }
 
 var (
-	widthFlag  float64
-	heightFlag float64
-	listViews  bool
+	noValuesFlag bool
+	widthFlag    float64
+	heightFlag   float64
+	listViews    bool
 	// -at/-line drive the `at` command: switch the running preview to the
 	// view under the editor's cursor (see runAt).
 	atFile string

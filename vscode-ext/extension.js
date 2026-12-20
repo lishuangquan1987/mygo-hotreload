@@ -719,11 +719,57 @@ function startFollow() {
   });
   vscode.workspace.onDidSaveTextDocument((doc) => {
     if (doc.languageId !== 'go') return;
+    cancelPrebuildOffer(doc.uri);
     scheduleFollow(600); // after the tool settles (patch or recompile)
+  });
+  vscode.workspace.onDidChangeTextDocument((e) => {
+    if (e.document.languageId !== 'go' || !e.contentChanges.length) return;
+    if (!vscode.workspace.getConfiguration('mygoPreview').get('prebuildUnsaved', true)) return;
+    schedulePrebuildOffer(e.document);
+  });
+  vscode.workspace.onDidOpenTextDocument((doc) => {
+    if (doc.languageId !== 'go' || !doc.isDirty) return;
+    if (!vscode.workspace.getConfiguration('mygoPreview').get('prebuildUnsaved', true)) return;
+    schedulePrebuildOffer(doc);
   });
 }
 function stopFollow() {
   if (followPending) { clearTimeout(followPending); followPending = undefined; }
+  for (const t of prebuildOffers.values()) clearTimeout(t);
+  prebuildOffers.clear();
+}
+
+// --- speculative prebuild of unsaved buffers --------------------------------
+// Typing produces a stream of document changes. The tool's own debounce is
+// 400 ms; posting at most one offer per file per 500 ms of quiet keeps the
+// control channel quiet too. Saving cancels a pending offer (the saved
+// content is already what the tool watches on disk).
+const prebuildOffers = new Map();
+function schedulePrebuildOffer(doc) {
+  if (!proc || proc.killed) return;
+  if (doc.uri.scheme !== 'file') return;
+  const key = doc.uri.toString();
+  const prev = prebuildOffers.get(key);
+  if (prev) clearTimeout(prev);
+  prebuildOffers.set(key, setTimeout(() => {
+    prebuildOffers.delete(key);
+    if (!proc || proc.killed) return;
+    const url = readSessionUrl(doc.uri);
+    if (!url) return;
+    fetch(url + '/api/buffer', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ file: doc.uri.fsPath, text: doc.getText() }),
+      signal: AbortSignal.timeout(3000),
+    }).then((r) => {
+      if (!r.ok) log(`prebuild offer rejected: HTTP ${r.status}`);
+    }).catch(() => { /* host restarting: the next edit offers again */ });
+  }, 500));
+}
+function cancelPrebuildOffer(uri) {
+  const key = uri.toString();
+  const t = prebuildOffers.get(key);
+  if (t) { clearTimeout(t); prebuildOffers.delete(key); }
 }
 
 // --- status bar polling ------------------------------------------------------

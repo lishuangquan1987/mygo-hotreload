@@ -2,7 +2,7 @@
   "name": "mygo-preview",
   "displayName": "mygo Preview",
   "description": "Design-time preview for mygo native-UI projects: click into a view function and the preview switches to it in-process; saving hot-reloads.",
-  "version": "0.2.21",
+  "version": "0.3.0",
   "publisher": "mygo",
   "license": "MIT",
   "engines": {
@@ -73,6 +73,11 @@
           "type": "boolean",
           "default": true,
           "description": "Start the preview automatically when a mygo project opens, and restart it if it crashes. Turn off to start it manually (alt+shift-p)."
+        },
+        "mygoPreview.prebuildUnsaved": {
+          "type": "boolean",
+          "default": true,
+          "description": "Speculatively compile unsaved Go buffer text in the background so saving installs the already-built preview instantly. Failed speculative builds are ignored (no error is shown until you save)."
         }
       }
     }

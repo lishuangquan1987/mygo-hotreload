@@ -1,0 +1,1062 @@
+package main
+
+// instrument.go: design-time literal instrumentation.
+//
+// Ordinary design edits — a button's label, a colour, a gap or font size, a
+// boolean option — are Go literals. Without help each one changes the compiled
+// package and forces a full compile-and-link plus a process restart. This file
+// makes those edits a value swap instead:
+//
+//   - every safe literal site in the project's own packages is rewritten to a
+//     tiny runtime lookup (package-local __mygoPV* helpers in a generated
+//     file, backed by hostlib's value table);
+//   - a manifest records, per file, the token index of each site, its kind
+//     and its target type;
+//   - on a save the tool compares the token streams of the built snapshot and
+//     the new source. Identical tokens (comment edits) are a no-op; tokens
+//     that differ only at manifest sites become a new value table sent to the
+//     running host (POST /api/values); any other difference recompiles.
+//
+// Instrumentation is conservative: only direct call arguments, composite
+// literal values, assignment right-hand sides and return results are
+// candidates, and constants-requiring builtins (len, cap, min, max, unsafe…)
+// are left alone. If type-checking a package fails, the package is left
+// untouched so the real compiler reports the error.
+
+import (
+	"bytes"
+	"crypto/sha1"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"go/ast"
+	"go/importer"
+	"go/parser"
+	"go/scanner"
+	"go/token"
+	"go/types"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+// site is one instrumented literal, identified inside its file by the token
+// stream index of the literal token (comments and whitespace are not tokens).
+type site struct {
+	Key      uint32 `json:"key"`
+	Token    int    `json:"token"`
+	Kind     string `json:"kind"` // string | int | uint | float | bool
+	Type     string `json:"type"` // Go type expression usable in this file
+	Bits     int    `json:"bits,omitempty"`
+	Unsigned bool   `json:"unsigned,omitempty"`
+}
+
+type fileSites struct {
+	File        string `json:"file"`
+	Transformed bool   `json:"transformed,omitempty"`
+	Sites       []site `json:"sites"`
+}
+
+// valueUpdate is the JSON shape hostlib.Value accepts.
+type valueUpdate struct {
+	Key  uint32  `json:"k"`
+	Kind string  `json:"kind"`
+	S    string  `json:"s,omitempty"`
+	I    int64   `json:"i,omitempty"`
+	U    uint64  `json:"u,omitempty"`
+	F    float64 `json:"f,omitempty"`
+	B    bool    `json:"b,omitempty"`
+}
+
+// listPkg is the subset of `go list -json` this file needs.
+type listPkg struct {
+	ImportPath string
+	Dir        string
+	Name       string
+	Export     string
+	GoFiles    []string
+	CgoFiles   []string
+	Standard   bool
+	DepOnly    bool
+}
+
+const pvHelperFile = "zz_preview_values.go"
+
+// instrument prepares the overlay for the current project snapshot: it
+// type-checks the module's packages, rewrites safe literal sites, adds a
+// package-local helper file to each instrumented package, and writes the
+// overlay. The unmodified sources on disk are never touched.
+func (g *gen) instrument(cfg *config) error {
+	stamp := g.sourceStamp()
+	if stamp != "" && stamp == g.instStamp {
+		// The manifest still describes this exact source snapshot. Rewrite
+		// the overlay only when a previous round replaced it (a failed
+		// instrumented build fell back to the plain overlay).
+		if g.instOverlay != nil {
+			return g.writeOverlay(g.instOverlay)
+		}
+		return g.writeOverlay(g.baseOverlay)
+	}
+	g.manifest = nil
+	g.instrumented = false
+	g.instOverlay = nil
+	writeBase := func() error { return g.writeOverlay(g.baseOverlay) }
+	// The listing must see the plain generated entry, never a previous
+	// round's instrumented overlay.
+	if err := writeBase(); err != nil {
+		return err
+	}
+
+	pkgs, exports, err := g.listLocalPackages()
+	if err != nil {
+		// Instrumentation is an optimization: a project the tool cannot list
+		// here still compiles and reloads the old way.
+		verbosef("values: go list failed: %v", err)
+		g.instStamp = stamp
+		return writeBase()
+	}
+	if len(pkgs) == 0 {
+		verbosef("values: no local packages to instrument")
+		g.instStamp = stamp
+		return writeBase()
+	}
+
+	// Type-check every local package in parallel from the export data the Go
+	// command already cached (go list -export produced it). Each check is
+	// 50–250 ms; the whole module is a fraction of a rebuild.
+	type result struct {
+		pkg   listPkg
+		units []fileUnit
+		ok    bool
+	}
+	results := make([]result, len(pkgs))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 4)
+	for i, pkg := range pkgs {
+		wg.Add(1)
+		go func(i int, pkg listPkg) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			units, ok := g.analyzePackage(pkg, exports)
+			if !ok || len(units) == 0 {
+				verbosef("values: skipped %s (ok=%v units=%d)", pkg.ImportPath, ok, len(units))
+			}
+			results[i] = result{pkg: pkg, units: units, ok: ok}
+		}(i, pkg)
+	}
+	wg.Wait()
+
+	overlay := make(map[string]string, len(g.baseOverlay)+32)
+	for k, v := range g.baseOverlay {
+		overlay[k] = v
+	}
+	manifest := map[string]fileSites{}
+	instRoot := filepath.Join(g.dir, "inst")
+	instrumentedAny := false
+	usedKeys := map[uint32]bool{}
+	totalSites := 0
+
+	for _, res := range results {
+		if !res.ok || len(res.units) == 0 {
+			continue
+		}
+		// Sort units and sites for deterministic keys.
+		sort.Slice(res.units, func(i, j int) bool { return res.units[i].origPath < res.units[j].origPath })
+		pkgKey := strings.ReplaceAll(res.pkg.ImportPath, "/", "_")
+		pkgOut := filepath.Join(instRoot, pkgKey)
+		if err := os.MkdirAll(pkgOut, 0o755); err != nil {
+			continue
+		}
+		pkgSites := 0
+		for _, u := range res.units {
+			if len(u.sites) == 0 {
+				continue
+			}
+			sort.Slice(u.sites, func(i, j int) bool { return u.sites[i].start < u.sites[j].start })
+			// Keys are hashes of (file, token index), not a global sequence:
+			// editing one file must not renumber sites in every other file,
+			// or their instrumented overlay content would change and the Go
+			// build cache would drop every local package on any save.
+			for k := range u.sites {
+				key := siteKey(u.origPath, u.sites[k].site.Token)
+				for usedKeys[key] {
+					key++
+				}
+				usedKeys[key] = true
+				u.sites[k].site.Key = key
+				u.sites[k].repl = patchValueKey(u.sites[k].repl, key)
+				totalSites++
+			}
+			out := u.src
+			for i := len(u.sites) - 1; i >= 0; i-- {
+				s := u.sites[i]
+				out = append(out[:s.start], append([]byte(s.repl), out[s.end:]...)...)
+			}
+			dst := filepath.Join(pkgOut, filepath.Base(u.origPath))
+			if err := os.WriteFile(dst, out, 0o644); err != nil {
+				continue
+			}
+			overlay[u.origPath] = dst
+			fs := fileSites{File: u.origPath, Transformed: u.transformed}
+			for _, s := range u.sites {
+				fs.Sites = append(fs.Sites, s.site)
+			}
+			manifest[u.origPath] = fs
+			pkgSites += len(fs.Sites)
+		}
+		if pkgSites > 0 {
+			helper := g.pvHelperSource(res.pkg.Name)
+			hpath := filepath.Join(pkgOut, pvHelperFile)
+			if err := os.WriteFile(hpath, []byte(helper), 0o644); err == nil {
+				overlay[filepath.Join(res.pkg.Dir, pvHelperFile)] = hpath
+				instrumentedAny = true
+			}
+		}
+	}
+
+	g.manifest = manifest
+	g.instOverlay = overlay
+	g.instrumented = instrumentedAny
+	if instrumentedAny {
+		g.instStamp = stamp
+	} else {
+		g.instStamp = "" // let the next round re-analyze (the project may be mid-edit)
+	}
+	if instrumentedAny {
+		if b, err := json.MarshalIndent(manifest, "", "  "); err == nil {
+			_ = os.WriteFile(filepath.Join(g.dir, "sites.json"), b, 0o644)
+		}
+	}
+	verbosef("values: instrumented=%v packages=%d sites=%d", instrumentedAny, len(results), totalSites)
+	return g.writeOverlay(overlay)
+}
+
+// siteKey derives a stable, non-zero site key from the file path and the
+// literal's token index within it.
+func siteKey(path string, tokenIdx int) uint32 {
+	sum := sha1.Sum([]byte(strconv.Itoa(tokenIdx) + "\x00" + path))
+	k := uint32(sum[0]) | uint32(sum[1])<<8 | uint32(sum[2])<<16 | uint32(sum[3])<<24
+	if k == 0 {
+		k = 1
+	}
+	return k
+}
+
+// verbosef logs only with MYGO_PREVIEW_VERBOSE set, matching the
+// tool's other diagnostics.
+func verbosef(format string, a ...any) {
+	if os.Getenv("MYGO_PREVIEW_VERBOSE") != "" {
+		fmt.Printf("  "+format+"\n", a...)
+	}
+}
+
+// fileUnit is one parsed file of a local package ready to be rewritten.
+type fileUnit struct {
+	origPath    string
+	src         []byte // the source the compiled build uses (transformed main in app mode)
+	transformed bool
+	sites       []siteEdit
+}
+
+type siteEdit struct {
+	start int
+	end   int
+	repl  string
+	site
+}
+
+func (g *gen) writeOverlay(replace map[string]string) error {
+	ov := overlayJSON{Replace: map[string]string{}}
+	for k, v := range replace {
+		ov.Replace[k] = v
+	}
+	b, err := json.MarshalIndent(ov, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(g.overlay, b, 0o644)
+}
+
+func (g *gen) pvHelperSource(pkgName string) string {
+	return "// Code generated by mygo-preview; DO NOT EDIT.\n" +
+		"// Runtime lookups for instrumented design-time literals.\n\n" +
+		"package " + pkgName + "\n\n" +
+		"import host \"" + g.hostPkg + "\"\n\n" +
+		"func __mygoPVS(k uint32, def string) string { return host.PVString(k, def) }\n" +
+		"func __mygoPVI(k uint32, def int64) int64 { return host.PVInt(k, def) }\n" +
+		"func __mygoPVU(k uint32, def uint64) uint64 { return host.PVUint(k, def) }\n" +
+		"func __mygoPVF(k uint32, def float64) float64 { return host.PVFloat(k, def) }\n" +
+		"func __mygoPVB(k uint32, def bool) bool { return host.PVBool(k, def) }\n"
+}
+
+// sourceStamp fingerprints the watched sources plus the parameters that
+// decide instrumentation (host package path).
+func (g *gen) sourceStamp() string {
+	h := sha1.New()
+	files := watchFiles(g.root)
+	sort.Strings(files)
+	for _, f := range files {
+		b, err := g.sourceBytes(f)
+		if err != nil {
+			continue
+		}
+		h.Write([]byte(f))
+		// Line endings are not part of the build: an editor that saves a
+		// buffer with CRLF while its unsaved text used LF must still hit
+		// the speculative build stamped from the buffer.
+		h.Write(bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n")))
+	}
+	h.Write([]byte(g.hostPkg))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// sourceBytes reads a source as this generator sees it: a speculative clone
+// overlays unsaved editor buffers over what is on disk.
+func (g *gen) sourceBytes(path string) ([]byte, error) {
+	if g.bufOverride != nil {
+		if b, ok := g.bufOverride[path]; ok {
+			return b, nil
+		}
+	}
+	return os.ReadFile(path)
+}
+
+// debugSourceStamp returns both the raw seen-by-this-generator hash and the
+// list of files it covers.
+func (g *gen) debugSourceFiles() []string {
+	return watchFiles(g.root)
+}
+
+// listLocalPackages returns the module's packages in the dependency graph of
+// the build target, with the export-data map for the importer.
+func (g *gen) listLocalPackages() ([]listPkg, map[string]string, error) {
+	args := []string{"list", "-modfile=" + g.modfile, "-overlay=" + g.overlay, "-export", "-deps", "-e", "-json", g.target}
+	cmd := exec.Command("go", args...)
+	cmd.Dir = g.root
+	out, err := cmd.Output()
+	if err != nil && len(out) == 0 {
+		return nil, nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(out))
+	rootClean := filepath.Clean(g.root) + string(filepath.Separator)
+	genClean := filepath.Clean(g.dir)
+	var pkgs []listPkg
+	exports := map[string]string{}
+	for {
+		var p listPkg
+		if derr := dec.Decode(&p); derr != nil {
+			break
+		}
+		if p.Export != "" {
+			exports[p.ImportPath] = p.Export
+		}
+		if p.Standard || p.Dir == "" || len(p.GoFiles) == 0 || len(p.CgoFiles) > 0 {
+			continue
+		}
+		clean := filepath.Clean(p.Dir)
+		if !strings.HasPrefix(clean+string(filepath.Separator), rootClean) {
+			continue
+		}
+		// Generated state lives under .mygopreview (hostlib copy, prebuild
+		// clones, generated entries): never instrument the preview's own
+		// machinery, whichever directory is the current work dir.
+		if strings.HasPrefix(clean, genClean+string(filepath.Separator)) || clean == genClean ||
+			strings.Contains(string(filepath.Separator)+strings.TrimPrefix(clean, rootClean), string(filepath.Separator)+".mygopreview"+string(filepath.Separator)) {
+			continue
+		}
+		pkgs = append(pkgs, p)
+	}
+	sort.Slice(pkgs, func(i, j int) bool { return pkgs[i].ImportPath < pkgs[j].ImportPath })
+	return pkgs, exports, nil
+}
+
+// analyzePackage parses and type-checks one local package and returns the
+// files with their instrumentable literal edits.
+func (g *gen) analyzePackage(pkg listPkg, exports map[string]string) ([]fileUnit, bool) {
+	overlay := g.baseOverlay
+	readFile := func(path string) ([]byte, error) {
+		if dst, ok := overlay[path]; ok {
+			return g.sourceBytes(dst)
+		}
+		if dst, ok := g.overlayPathFor(path); ok {
+			return g.sourceBytes(dst)
+		}
+		return g.sourceBytes(path)
+	}
+	fset := token.NewFileSet()
+	var files []*ast.File
+	var names []string
+	var contents [][]byte
+	for _, name := range pkg.GoFiles {
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		path := filepath.Join(pkg.Dir, name)
+		if path == filepath.Join(pkg.Dir, pvHelperFile) {
+			continue
+		}
+		b, err := readFile(path)
+		if err != nil {
+			return nil, false
+		}
+		af, err := parser.ParseFile(fset, path, b, 0)
+		if err != nil {
+			return nil, false
+		}
+		files = append(files, af)
+		names = append(names, path)
+		contents = append(contents, b)
+	}
+	if len(files) == 0 {
+		return nil, false
+	}
+	imp := importer.ForCompiler(fset, "gc", func(path string) (io.ReadCloser, error) {
+		if f, ok := exports[path]; ok && f != "" {
+			return os.Open(f)
+		}
+		// "unsafe" has no export file; the gc importer knows it specially, but
+		// the lookup is only called for non-special packages.
+		return nil, fmt.Errorf("no export data for %s", path)
+	})
+	info := &types.Info{
+		Types:     make(map[ast.Expr]types.TypeAndValue),
+		Uses:      make(map[*ast.Ident]types.Object),
+		Implicits: make(map[ast.Node]types.Object),
+	}
+	conf := types.Config{Importer: imp}
+	if _, err := conf.Check(pkg.ImportPath, fset, files, info); err != nil {
+		return nil, false
+	}
+
+	var units []fileUnit
+	for i, file := range files {
+		path := names[i]
+		src := contents[i]
+		// The generated entry file is not user source.
+		if strings.HasSuffix(path, "zz_preview_entry.go") {
+			continue
+		}
+		if _, ok := g.baseOverlay[path]; ok {
+			// Only the transformed main file is in the base overlay; it is
+			// still user source and instrumented below.
+			if path != g.transformedMain {
+				continue
+			}
+		}
+		transformed := path == g.transformedMain
+		sites := collectSites(fset, file, src, info, pkg.ImportPath)
+		units = append(units, fileUnit{origPath: path, src: src, transformed: transformed, sites: sites})
+	}
+	return units, true
+}
+
+// overlayPathFor resolves a source path through the generated-file map used
+// for the transformed main file when instrumentation runs on it directly.
+func (g *gen) overlayPathFor(path string) (string, bool) {
+	if path == g.transformedMain {
+		return filepath.Join(g.dir, "app", "main_preview.go.txt"), true
+	}
+	return "", false
+}
+
+// collectSites finds candidate literals in one type-checked file and builds
+// their replacements. Positions are byte offsets in src.
+func collectSites(fset *token.FileSet, file *ast.File, src []byte, info *types.Info, pkgPath string) []siteEdit {
+	tf := fset.File(file.Pos())
+	if tf == nil {
+		return nil
+	}
+	// A file with a dot import makes type spelling ambiguous (bare names
+	// could belong to the imported package); leave it untouched.
+	for _, imp := range file.Imports {
+		if imp.Name != nil && imp.Name.Name == "." {
+			return nil
+		}
+	}
+	importName := fileImportNames(file, info)
+	typeExprOf := func(t types.Type) (string, bool) {
+		return expressibleType(t, pkgPath, importName)
+	}
+	// Token index of each byte offset in the token stream (comments skipped),
+	// matching the scanner the hot-path comparison uses.
+	tokAt := map[int]int{}
+	{
+		fset2 := token.NewFileSet()
+		f2 := fset2.AddFile("", fset2.Base(), len(src))
+		var sc scanner.Scanner
+		sc.Init(f2, src, nil, 0)
+		idx := 0
+		for {
+			pos, tok, _ := sc.Scan()
+			if tok == token.EOF {
+				break
+			}
+			tokAt[f2.Offset(pos)] = idx
+			idx++
+		}
+	}
+	var edits []siteEdit
+	add := func(expr ast.Expr) {
+		var litTok token.Token
+		var litText string
+		var b bool
+		switch e := expr.(type) {
+		case *ast.BasicLit:
+			litTok, litText = e.Kind, e.Value
+		case *ast.Ident:
+			if e.Name != "true" && e.Name != "false" {
+				return
+			}
+			obj := info.Uses[e]
+			c, ok := obj.(*types.Const)
+			if !ok || c.Pkg() != nil {
+				return // shadowed or not the predeclared constant
+			}
+			b = e.Name == "true"
+			litTok = token.IDENT
+			litText = e.Name
+		default:
+			return
+		}
+		tv, ok := info.Types[expr]
+		if !ok || tv.Type == nil {
+			return
+		}
+		t := tv.Type
+		if _, ok := t.(*types.TypeParam); ok {
+			return
+		}
+		// Untyped literals take their default type outside const contexts
+		// (the positions we instrument are always runtime expressions).
+		if bt, ok := t.(*types.Basic); ok && bt.Info()&types.IsUntyped != 0 {
+			t = types.Default(t)
+		}
+		ub, ok := t.Underlying().(*types.Basic)
+		if !ok {
+			return
+		}
+		typeExpr, ok := typeExprOf(t)
+		if !ok {
+			return
+		}
+		var kind, repl string
+		bits := 64
+		if b, ok := t.Underlying().(*types.Basic); ok {
+			switch b.Kind() {
+			case types.Int8, types.Uint8:
+				bits = 8
+			case types.Int16, types.Uint16:
+				bits = 16
+			case types.Int32, types.Uint32, types.Float32:
+				bits = 32
+			}
+		}
+		unsigned := false
+		switch {
+		case ub.Info()&types.IsString != 0:
+			if litTok != token.STRING {
+				return
+			}
+			v, err := strconv.Unquote(litText)
+			if err != nil {
+				return
+			}
+			_ = v
+			kind = "string"
+			call := fmt.Sprintf("__mygoPVS(%s, %s)", placeholderKey, litText)
+			if typeExpr == "string" {
+				repl = call
+			} else {
+				repl = typeExpr + "(" + call + ")"
+			}
+		case ub.Info()&types.IsBoolean != 0:
+			if litTok != token.IDENT {
+				return
+			}
+			kind = "bool"
+			call := fmt.Sprintf("__mygoPVB(%s, %s)", placeholderKey, litText)
+			if typeExpr == "bool" {
+				repl = call
+			} else {
+				repl = typeExpr + "(" + call + ")"
+			}
+		case ub.Info()&types.IsInteger != 0:
+			if litTok != token.INT {
+				return
+			}
+			clean := strings.ReplaceAll(litText, "_", "")
+			if ub.Info()&types.IsUnsigned != 0 {
+				if _, err := strconv.ParseUint(clean, 0, 64); err != nil {
+					return
+				}
+				kind = "uint"
+				unsigned = true
+				repl = fmt.Sprintf("%s(__mygoPVU(%s, %s))", typeExpr, placeholderKey, litText)
+			} else {
+				if _, err := strconv.ParseInt(clean, 0, 64); err != nil {
+					return
+				}
+				kind = "int"
+				repl = fmt.Sprintf("%s(__mygoPVI(%s, %s))", typeExpr, placeholderKey, litText)
+			}
+		case ub.Info()&types.IsFloat != 0:
+			if litTok != token.INT && litTok != token.FLOAT {
+				return
+			}
+			clean := strings.ReplaceAll(litText, "_", "")
+			if _, err := strconv.ParseFloat(clean, 64); err != nil {
+				return
+			}
+			if bits == 32 {
+				if _, err := strconv.ParseFloat(clean, 32); err != nil {
+					return
+				}
+			}
+			kind = "float"
+			repl = fmt.Sprintf("%s(__mygoPVF(%s, %s))", typeExpr, placeholderKey, litText)
+		default:
+			return
+		}
+		start := tf.Offset(expr.Pos())
+		end := tf.Offset(expr.End())
+		if start < 0 || end <= start || end > len(src) {
+			return
+		}
+		if _, dup := tokAt[start]; !dup {
+			return
+		}
+		_ = b
+		edits = append(edits, siteEdit{
+			start: start, end: end, repl: repl,
+			site: site{Token: tokAt[start], Kind: kind, Type: typeExpr, Bits: bits, Unsigned: unsigned},
+		})
+	}
+	// Keys get filled in later (file order); temporarily use 0.
+	_ = add
+	// Walk the file once. Const declarations are skipped wholesale (their
+	// values must stay constants), and switch case lists too (their values
+	// are often intended as constants). Composite literal types are not
+	// visited as elements, so array lengths in types stay untouched.
+	var walk func(n ast.Node) bool
+	walk = func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.GenDecl:
+			// Package-level constants must stay constant, and package-level
+			// vars are computed once at init: a runtime lookup there would
+			// never be re-evaluated by a reload.
+			if x.Tok == token.CONST || x.Tok == token.VAR {
+				return false
+			}
+		case *ast.CaseClause:
+			for _, e := range x.List {
+				_ = e // constant-ish case values are left alone
+			}
+			for _, s := range x.Body {
+				walk(s)
+			}
+			return false
+		case *ast.CallExpr:
+			if skipCall(x, info) {
+				return false // constant-requiring builtin: leave untouched
+			}
+			// A conversion to a type parameter cannot name a concrete type
+			// in the replacement: skip those.
+			if tv, ok := info.Types[x.Fun]; ok && tv.IsType() {
+				if _, isTP := tv.Type.(*types.TypeParam); isTP {
+					return false
+				}
+			}
+			for _, a := range x.Args {
+				add(a)
+			}
+		case *ast.CompositeLit:
+			for _, e := range x.Elts {
+				if kv, ok := e.(*ast.KeyValueExpr); ok {
+					add(kv.Value)
+				} else {
+					add(e)
+				}
+			}
+		case *ast.AssignStmt:
+			for _, r := range x.Rhs {
+				add(r)
+			}
+		case *ast.ReturnStmt:
+			for _, r := range x.Results {
+				add(r)
+			}
+		}
+		return true
+	}
+	ast.Inspect(file, func(node ast.Node) bool {
+		if node == nil {
+			return false
+		}
+		return walk(node)
+	})
+	return edits
+}
+
+// skipCall reports calls that must stay compile-time constant expressions:
+// constant-capable builtins and the unsafe package's size/offset builtins.
+func skipCall(call *ast.CallExpr, info *types.Info) bool {
+	switch f := call.Fun.(type) {
+	case *ast.Ident:
+		obj, ok := info.Uses[f].(*types.Builtin)
+		if !ok {
+			return false
+		}
+		switch obj.Name() {
+		case "len", "cap", "min", "max", "complex", "real", "imag":
+			return true
+		}
+		return false
+	case *ast.SelectorExpr:
+		if id, ok := f.X.(*ast.Ident); ok {
+			if pkgName, ok := info.Uses[id].(*types.PkgName); ok {
+				if pkgName.Imported().Path() == "unsafe" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// qualifierFor returns a types.Qualifier that renders package names the way
+// the file refers to them (respecting import aliases and dot imports).
+// fileImportNames maps every import path this file uses to the name it is
+// bound to there (explicit alias, the package's own name, or the name a
+// selector uses when they differ).
+func fileImportNames(file *ast.File, info *types.Info) map[string]string {
+	local := map[string]string{}
+	for _, imp := range file.Imports {
+		path, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		if imp.Name != nil {
+			if imp.Name.Name == "." || imp.Name.Name == "_" {
+				continue
+			}
+			local[path] = imp.Name.Name
+			continue
+		}
+		if obj, ok := info.Implicits[imp]; ok {
+			if pn, ok := obj.(*types.PkgName); ok {
+				local[path] = pn.Name()
+			}
+		}
+		if _, ok := local[path]; !ok {
+			if name := referencedPkgName(file, info, path); name != "" {
+				local[path] = name
+			}
+		}
+		if _, ok := local[path]; !ok {
+			if base := path; base != "" {
+				if i := strings.LastIndexByte(base, '/'); i >= 0 {
+					base = base[i+1:]
+				}
+				local[path] = base
+			}
+		}
+	}
+	return local
+}
+
+// expressibleType renders t as a Go type expression that may be written in
+// a file of package pkgPath with the import names the file already has.
+// Only named basic types, their pointers, slices, arrays, maps and the
+// predeclared basics are rendered; anything else (type parameters, named
+// container types, structs, interfaces) is rejected so the replacement can
+// never fail to compile.
+func expressibleType(t types.Type, pkgPath string, imports map[string]string) (string, bool) {
+	switch x := t.(type) {
+	case *types.Named:
+		obj := x.Obj()
+		if obj == nil {
+			return "", false
+		}
+		if _, ok := x.Underlying().(*types.Basic); !ok {
+			return "", false
+		}
+		if obj.Pkg() == nil {
+			return obj.Name(), true
+		}
+		if obj.Pkg().Path() == pkgPath {
+			// Same package: unexported named types are just as visible.
+			// (A function-local type cannot be named at package scope; its
+			// parent is the enclosing function and has no package scope.)
+			if obj.Parent() != obj.Pkg().Scope() {
+				return "", false
+			}
+			return obj.Name(), true
+		}
+		name, ok := imports[obj.Pkg().Path()]
+		if !ok || !obj.Exported() {
+			return "", false
+		}
+		return name + "." + obj.Name(), true
+	case *types.Basic:
+		if x.Info()&types.IsUntyped != 0 {
+			return "", false
+		}
+		return x.Name(), true
+	case *types.Pointer:
+		elem, ok := expressibleType(x.Elem(), pkgPath, imports)
+		if !ok {
+			return "", false
+		}
+		return "*" + elem, true
+	case *types.Slice:
+		elem, ok := expressibleType(x.Elem(), pkgPath, imports)
+		if !ok {
+			return "", false
+		}
+		return "[]" + elem, true
+	case *types.Array:
+		elem, ok := expressibleType(x.Elem(), pkgPath, imports)
+		if !ok {
+			return "", false
+		}
+		return fmt.Sprintf("[%d]%s", x.Len(), elem), true
+	case *types.Map:
+		k, ok := expressibleType(x.Key(), pkgPath, imports)
+		if !ok {
+			return "", false
+		}
+		v, ok := expressibleType(x.Elem(), pkgPath, imports)
+		if !ok {
+			return "", false
+		}
+		return "map[" + k + "]" + v, true
+	}
+	return "", false
+}
+
+// referencedPkgName finds the local name of an import by looking at how this
+// file uses it.
+func referencedPkgName(file *ast.File, info *types.Info, path string) string {
+	name := ""
+	ast.Inspect(file, func(n ast.Node) bool {
+		if name != "" {
+			return false
+		}
+		if sel, ok := n.(*ast.SelectorExpr); ok {
+			if id, ok := sel.X.(*ast.Ident); ok {
+				if pn, ok := info.Uses[id].(*types.PkgName); ok && pn.Imported().Path() == path {
+					name = id.Name
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return name
+}
+
+const placeholderKey = "__MYGO_KEY__"
+
+// patchValueKey fills the key placeholder in a generated replacement.
+func patchValueKey(repl string, key uint32) string {
+	return strings.Replace(repl, placeholderKey, strconv.FormatUint(uint64(key), 10), 1)
+}
+
+// valueOnlyChanges compares the built snapshot's token streams against the
+// files on disk. It returns the new runtime values when every difference is
+// at an instrumented literal site (ok=true, changed=true), ok with no changes
+// for comment-only edits, or ok=false when a recompile is needed.
+func (g *gen) valueOnlyChanges() (updates []valueUpdate, changed bool, ok bool) {
+	if !g.instrumented || len(g.manifest) == 0 || g.content == nil {
+		verbosef("values: no manifest (instrumented=%v manifest=%d content=%d)", g.instrumented, len(g.manifest), len(g.content))
+		return nil, false, false
+	}
+	files := watchFiles(g.root)
+	// New or deleted files are structural.
+	if len(files) != len(g.content) {
+		verbosef("values: file count changed (%d -> %d)", len(g.content), len(files))
+		return nil, false, false
+	}
+	for _, f := range files {
+		if _, tracked := g.content[f]; !tracked {
+			verbosef("values: new file %s", f)
+			return nil, false, false
+		}
+	}
+	for _, f := range files {
+		before := g.content[f]
+		now, err := os.ReadFile(f)
+		if err != nil {
+			return nil, false, false
+		}
+		if bytes.Equal(before, now) {
+			continue
+		}
+		// Reconstruct the uninstrumented source the previous build was made
+		// from (the transformed main for app mode).
+		oldBuild := before
+		if g.transformedMain == f {
+			out, _, terr := transformMain(before, f)
+			if terr != nil {
+				return nil, false, false
+			}
+			oldBuild = out
+		}
+		if oldBuild == nil {
+			verbosef("values: no old source for %s", f)
+			return nil, false, false
+		}
+		newBuild := now
+		fs, hasSites := g.manifest[f]
+		if hasSites && fs.Transformed {
+			out, _, err := transformMain(now, f)
+			if err != nil {
+				return nil, false, false
+			}
+			newBuild = out
+		} else if g.transformedMain == f {
+			out, _, err := transformMain(now, f)
+			if err != nil {
+				return nil, false, false
+			}
+			newBuild = out
+		}
+		oldToks := scanTokens(oldBuild)
+		newToks := scanTokens(newBuild)
+		if len(oldToks) != len(newToks) {
+			verbosef("values: token count changed in %s (%d -> %d)", f, len(oldToks), len(newToks))
+			return nil, false, false
+		}
+		byTok := map[int]site{}
+		for _, s := range fs.Sites {
+			byTok[s.Token] = s
+		}
+		for i := range oldToks {
+			o, n := oldToks[i], newToks[i]
+			if o.tok == n.tok && o.text == n.text {
+				continue
+			}
+			s, instrumented := byTok[i]
+			if !instrumented {
+				verbosef("values: unmapped token change in %s at token %d (%s %q -> %s %q)", f, i, o.tok, o.text, n.tok, n.text)
+				return nil, false, false
+			}
+			upd, ok := validateSiteValue(s, n)
+			if !ok {
+				verbosef("values: new value not valid for site %d (%s %s -> %s %q)", s.Key, s.Kind, s.Type, n.tok, n.text)
+				return nil, false, false
+			}
+			updates = append(updates, upd)
+			changed = true
+		}
+	}
+	return updates, changed, true
+}
+
+type tokItem struct {
+	tok  token.Token
+	text string
+}
+
+func scanTokens(src []byte) []tokItem {
+	fset := token.NewFileSet()
+	f := fset.AddFile("", fset.Base(), len(src))
+	var sc scanner.Scanner
+	sc.Init(f, src, nil, 0) // comments skipped
+	var out []tokItem
+	for {
+		_, tok, lit := sc.Scan()
+		if tok == token.EOF {
+			break
+		}
+		text := lit
+		if text == "" {
+			text = tok.String()
+		}
+		out = append(out, tokItem{tok: tok, text: text})
+	}
+	return out
+}
+
+// validateSiteValue checks that the new token is a legal value for the site's
+// compiled type and converts it to a host value update.
+func validateSiteValue(s site, t tokItem) (valueUpdate, bool) {
+	u := valueUpdate{Key: s.Key, Kind: s.Kind}
+	switch s.Kind {
+	case "string":
+		if t.tok != token.STRING {
+			return u, false
+		}
+		v, err := strconv.Unquote(t.text)
+		if err != nil {
+			return u, false
+		}
+		u.S = v
+	case "bool":
+		if t.tok != token.IDENT || (t.text != "true" && t.text != "false") {
+			return u, false
+		}
+		u.B = t.text == "true"
+	case "int":
+		if t.tok != token.INT {
+			return u, false
+		}
+		v, err := strconv.ParseInt(strings.ReplaceAll(t.text, "_", ""), 0, 64)
+		if err != nil {
+			return u, false
+		}
+		if inRangeInt(v, s.Bits) != nil && s.Bits > 0 && s.Bits < 64 {
+			return u, false
+		}
+		u.I = v
+	case "uint":
+		if t.tok != token.INT {
+			return u, false
+		}
+		v, err := strconv.ParseUint(strings.ReplaceAll(t.text, "_", ""), 0, 64)
+		if err != nil {
+			return u, false
+		}
+		if s.Bits > 0 && s.Bits < 64 && v >= uint64(1)<<s.Bits {
+			return u, false
+		}
+		u.U = v
+	case "float":
+		if t.tok != token.INT && t.tok != token.FLOAT {
+			return u, false
+		}
+		bits := 64
+		if s.Bits == 32 {
+			bits = 32
+		}
+		v, err := strconv.ParseFloat(strings.ReplaceAll(t.text, "_", ""), bits)
+		if err != nil {
+			return u, false
+		}
+		u.F = v
+	default:
+		return u, false
+	}
+	return u, true
+}
+
+func inRangeInt(v int64, bits int) error {
+	if bits <= 0 || bits >= 64 {
+		return nil
+	}
+	min := -(int64(1) << (bits - 1))
+	max := (int64(1) << (bits - 1)) - 1
+	if v < min || v > max {
+		return fmt.Errorf("out of range")
+	}
+	return nil
+}
