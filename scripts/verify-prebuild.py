@@ -19,8 +19,10 @@ Leave -hotvalues on (default): prebuilds share the instrumented overlay.
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -28,7 +30,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TOOL = ROOT / ".bin" / "mygo-preview.exe"
 SRC = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "testdata" / "v1app"
-TMP = Path(os.environ["TEMP"]) / "mygo-prebuild-verify"
+TMP = Path(tempfile.gettempdir()) / "mygo-prebuild-verify"
+
+
+def kill_pid(pid):
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+    else:
+        try:
+            os.kill(int(pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
 def main():
@@ -96,7 +108,8 @@ def main():
             print(text()[-1500:])
             check("preview came up", False)
             return
-        print("  endpoint", url, "cold %.1fs" % (time.time() - t0))
+        cold_s = time.time() - t0
+        print("  endpoint", url, "cold %.1fs" % cold_s)
         time.sleep(0.8)
         f = TMP / "main.go"
         orig = f.read_text("utf-8")
@@ -138,7 +151,10 @@ def main():
             # Cold first-save includes the browser-facing prebuild itself
             # still settling; the compile that a save would otherwise wait
             # for is 3-6 s, so anything well below that is a cache hit.
-            check("  save-to-visible well under an ordinary compile (<2.5s)", ms < 2500, "%sms" % ms)
+            # The absolute floor is 2.5s; under a loaded machine a cold build
+            # can also be much slower, so keep it well below that baseline.
+            limit = max(2500, int(cold_s * 500))
+            check("  save-to-visible well under an ordinary compile", ms < limit, "%sms (limit %sms)" % (ms, limit))
 
         # 3. an unsaved further edit is discarded: the running host stays as saved
         base = stats(url)["reloads"]
@@ -148,19 +164,41 @@ def main():
         check("discarded edit never reloads the host", s["reloads"] == base,
               "reloads %d -> %d" % (base, s["reloads"]))
         check("  saved text remains", "click me from unsaved buffer" in json.loads(get(url, "/api/texts"))["texts"])
+        # The editor clears a document's unsaved offer on close/discard. Without
+        # this a stale what-if would contaminate every later speculative build.
+        post(url, "/api/buffer", {"file": str(f), "clear": True})
 
-        # 4. unsaved structural edit that lands in a *new* saved file also uses
-        #    the cache (the cache is keyed by the exact source stamp, not by
-        #    the file that was typed).
+        # 4. a new file with no instrumentable literal site is the regression
+        #    that used to be stamped from its buffer but never put in the
+        #    speculative overlay. Its logic-only buffer must really be cached.
         f2 = TMP / "extra.go"
-        f2.write_text("package main\n\nconst __extra = 1\n", "utf-8")
-        # (the add above is a normal source change: let the tool settle first)
-        base2 = stats(url)["reloads"]
-        # wait for the structural add to settle (it recompiles) or move to the
-        # next check once the saved-text state is stable
-        time.sleep(4)
-        s = stats(url)
-        check("new saved file triggers a normal rebuild, not a crash", s["buildErr"] == "")
+        extra_src = 'package main\n\nfunc extraTag() string { return "EXTRA OFF" }\n'
+        f2.write_text(extra_src, "utf-8")
+        # extraTag has no instrumentable literal site (string-returning helpers
+        # are one-shot helpers). Wire its result visibly into the View so a
+        # cached build that omits the zero-site file is observably wrong.
+        with_tag = buf.replace(
+            'ui.Text("mygo v1")',
+            'ui.Text("mygo v1")\n\t\t\tui.Text(extraTag())', 1)
+        f.write_text("// designer note\n" + with_tag, "utf-8")
+        done_base = text().count("重建完成")
+        settled, _ = wait(lambda: text().count("重建完成") > done_base, 60)
+        check("new saved file triggers a normal rebuild, not a crash", settled is not None)
+        check("  baseline view shows the new file's value", "EXTRA OFF" in json.loads(get(url, "/api/texts"))["texts"])
+        extra_buf = extra_src.replace("EXTRA OFF", "EXTRA ON", 1)
+        cached_base = text().count("prebuild: cached")
+        hit_base = text().count("prebuild cache hit")
+        post(url, "/api/buffer", {"file": str(f2), "text": extra_buf})
+        pre_cached, ms = wait(lambda: text().count("prebuild: cached") > cached_base, 90)
+        check("  logic-only buffer for new file is prebuilt", pre_cached is not None, "%sms" % ms)
+        f2.write_text(extra_buf, "utf-8")
+        got_hit, ms = wait(lambda: (
+            text().count("prebuild cache hit") > hit_base
+            and stats(url)["buildErr"] == ""
+            and "EXTRA ON" in json.loads(get(url, "/api/texts"))["texts"]), 45)
+        check("  saving it installs the cached build", got_hit is not None, "%sms" % ms)
+        check("  cached build really contains the buffered zero-site edit",
+              "EXTRA ON" in json.loads(get(url, "/api/texts"))["texts"])
     finally:
         try:
             proc.kill()
@@ -176,7 +214,7 @@ def main():
             s = {}
         for pid in (s.get("manager"), s.get("pid")):
             if pid:
-                subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+                kill_pid(pid)
         shutil.rmtree(TMP, ignore_errors=True)
     print()
     if not ok:

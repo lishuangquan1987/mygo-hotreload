@@ -28,6 +28,9 @@ import (
 func (a *analyzer) Check() error {
 	entries := a.exportedViews()
 	if len(entries) == 0 {
+		if len(a.views) > 0 {
+			return fmt.Errorf("check: 只有 main 包中的视图；Go 不能 import main 包，请以库包运行 -check 或使用逐页巡检")
+		}
 		return fmt.Errorf("check: 没有可渲染的视图函数")
 	}
 
@@ -89,11 +92,11 @@ func (a *analyzer) buildRunner(entries []*viewFunc) string {
 	for i, v := range entries {
 		alias := fmt.Sprintf("pkg%d", i)
 		imports.WriteString(fmt.Sprintf("\t%s %q\n", alias, v.pkg.PkgPath))
-		var call string
+		call := alias + "." + v.decl.Name.Name
 		if v.recv != "" {
-			call = fmt.Sprintf("func(c *ui.Context) { %s.New%s().%s(c) }", alias, v.recv, v.decl.Name.Name)
-		} else {
-			call = fmt.Sprintf("%s.%s", alias, v.decl.Name.Name)
+			// A method value carries its exact receiver signature, whichever
+			// mygo generation (v0 *ui.Context or v1 no-arg) the view has.
+			call = fmt.Sprintf("%s.New%s().%s", alias, v.recv, v.decl.Name.Name)
 		}
 		body.WriteString(fmt.Sprintf("\trender(%q, %s)\n", v.name, call))
 	}
@@ -104,6 +107,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"reflect"
 	"runtime"
@@ -120,9 +124,47 @@ type page struct {
 
 var pages []page
 
-func render(name string, view func(c *ui.Context)) {
+// newTester calls ui.NewTester through reflection: v0 takes (func(*ui.Context),
+// int, int) while v1 takes (func(), float32, float32). A direct call in a
+// shared runner only compiles against one generation; reflection carries each
+// discovered method value's exact signature without choosing at compile time.
+func newTester(view any) *ui.Tester {
+	fn := reflect.ValueOf(ui.NewTester)
+	ft := fn.Type()
+	args := make([]reflect.Value, ft.NumIn())
+	args[0] = reflect.ValueOf(view)
+	for i := 1; i < len(args); i++ {
+		v := reflect.New(ft.In(i)).Elem()
+		n := int64(800)
+		if i == 1 {
+			n = 1280
+		}
+		switch v.Kind() {
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			v.SetInt(n)
+		case reflect.Float32, reflect.Float64:
+			v.SetFloat(float64(n))
+		}
+		args[i] = v
+	}
+	return fn.Call(args)[0].Interface().(*ui.Tester)
+}
+
+func render(name string, view any) {
 	fn := runtime.FuncForPC(reflect.ValueOf(view).Pointer()).Name()
-	tt := ui.NewTester(view, 1280, 800)
+	var tt *ui.Tester
+	switch v := view.(type) {
+	case func(c *ui.Context):
+		tt = newTester(v)
+	case func(c *ui.Context) ui.Element:
+		tt = newTester(func(c *ui.Context) { _ = v(c) })
+	case func():
+		tt = newTester(v)
+	case func() ui.Element:
+		tt = newTester(func() { _ = v() })
+	default:
+		panic(fmt.Sprintf("frame check: unsupported view shape %%T for %%s", view, name))
+	}
 	pages = append(pages, page{Func: name, Title: fn, Texts: tt.Texts()})
 }
 
@@ -258,6 +300,9 @@ func (a *analyzer) compare(real []realPage, srcLines map[string]bool) error {
 		wireTexts := htmlTexts(file)
 		wset := map[string]bool{}
 		for _, t := range wireTexts {
+			if t == pg.Func {
+				continue // the wireframe's own page-title header
+			}
 			wset[t] = true
 		}
 		rset := map[string]bool{}

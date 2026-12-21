@@ -39,7 +39,9 @@ func buildComponent(n *Node, args []ast.Expr, sc *scope, w *walker) {
 	case "row", "col", "box", "scroll", "grid", "space":
 		// containers: attrs come from builder methods
 	case "text":
-		if len(args) >= 1 {
+		if strings.HasSuffix(n.Tag, ".Textf") && len(args) >= 1 {
+			setTextf(n, args, sc, w)
+		} else if len(args) >= 1 {
 			setText(n, args[0], sc, w)
 		}
 	case "title":
@@ -78,13 +80,39 @@ func buildComponent(n *Node, args []ast.Expr, sc *scope, w *walker) {
 		}
 		n.Comp = "tag"
 	case "checkbox":
+		if label, ok := firstStringArg(args, sc, w); ok {
+			setText(n, label, sc, w)
+		}
 		if len(args) >= 1 {
-			setText(n, args[0], sc, w)
+			if js, ok := w.bindTarget(args[0], sc); ok {
+				n.Bind = js
+			}
 		}
 		n.Comp = "checkbox"
 	case "switch":
+		if len(args) >= 1 {
+			if js, ok := w.bindTarget(args[0], sc); ok {
+				n.Bind = js
+			}
+		}
+		if label, ok := firstStringArg(args, sc, w); ok {
+			setText(n, label, sc, w)
+		}
 		n.Comp = "switch"
 	case "slider":
+		if len(args) >= 1 {
+			if js, ok := w.bindTarget(args[0], sc); ok {
+				n.Bind = js
+			}
+		}
+		if len(args) >= 3 {
+			if v, ok := evalExpr(args[1], sc, w); ok {
+				n.Attr["data-min"] = v
+			}
+			if v, ok := evalExpr(args[2], sc, w); ok {
+				n.Attr["data-max"] = v
+			}
+		}
 		n.Comp = "slider"
 	case "progress":
 		if len(args) >= 1 {
@@ -179,10 +207,25 @@ func applyAnt(n *Node, tag string, args []ast.Expr, sc *scope, w *walker) {
 		if label, ok := firstStringArg(args, sc, w); ok {
 			setText(n, label, sc, w)
 		}
+		if len(args) >= 1 {
+			if js, ok := w.bindTarget(args[0], sc); ok {
+				n.Bind = js
+			}
+		}
 	case "Switch":
 		n.Comp = "switch"
+		if len(args) >= 1 {
+			if js, ok := w.bindTarget(args[0], sc); ok {
+				n.Bind = js
+			}
+		}
 	case "Slider":
 		n.Comp = "slider"
+		if len(args) >= 1 {
+			if js, ok := w.bindTarget(args[0], sc); ok {
+				n.Bind = js
+			}
+		}
 	case "Progress":
 		n.Comp = "progress"
 		if len(args) >= 1 {
@@ -315,7 +358,7 @@ func applyAnt(n *Node, tag string, args []ast.Expr, sc *scope, w *walker) {
 			// The handler is behaviour the page can run: compile its body so
 			// clicking the control moves the same state the Go code would
 			// (same helper the v1 builder-method form uses).
-			w.compileHandlers(n, call.Args, sc)
+			w.compileHandlers(n, sel.Sel.Name, call.Args, sc)
 			continue
 		}
 		applyOption(n, call, sc, w)
@@ -612,6 +655,19 @@ func setText(n *Node, e ast.Expr, sc *scope, w *walker) {
 	}
 	n.Text = "«" + w.exprText(e) + "»"
 	n.Dyn = true
+}
+
+// setTextf handles ui.Textf(format, args...). Treating it as an ordinary
+// component picked the first dynamic argument as the whole text and discarded
+// the format string ("page %d" rendered as just "0").
+func setTextf(n *Node, args []ast.Expr, sc *scope, w *walker) {
+	n.Dyn = true
+	if js, ok := w.sprintf(args, sc); ok {
+		n.TextJS = js
+		n.Text = "«Textf(" + w.exprText(args[0]) + ")»"
+		return
+	}
+	n.Text = "«Textf(" + w.exprText(args[0]) + ")»"
 }
 
 func intFromArgs(args []ast.Expr, sc *scope, w *walker) int {

@@ -94,7 +94,7 @@ var W = 0, H = 0;          // app window size in DIPs, from the host
 var appW = 0, appH = 0;    // the size the app asked for (the "application default")
 var viewName = '';         // the named view being previewed ("" = the whole app)
 var frameId = 0;           // last frame we hold
-var dark = false, textInput = false;
+var dark = false;
 var inFlight = false, again = false, lastChange = 0, idleMs = 40;
 
 // ---- input queue -----------------------------------------------------------
@@ -116,9 +116,13 @@ async function pump() {
   try {
     while (queue.length) {
       var ev = queue.shift();
-      await fetch('/api/input', {
+      var res = await fetch('/api/input', {
         method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(ev)
       });
+      if (res.ok) {
+        var j = await res.json();
+        if (j.reload) doReload();
+      }
       if (ev.kind === 'resize' || ev.kind === 'scale') await syncStats();
     }
   } catch (e) {
@@ -180,7 +184,6 @@ function syncStats() {
     if (s.building) { stateEl.textContent = '编译中…'; stateEl.classList.remove('ready'); }
     else if (s.buildErr) { stateEl.textContent = '有编译错误'; stateEl.classList.remove('ready'); }
     else { stateEl.textContent = '已就绪'; stateEl.classList.add('ready'); }
-    textInput = !!s.textInput;
     viewName = s.view || '';
     // A named view is a component under the designer's cursor: frame it like
     // a widget (white card, centred, readable) and offer the way back to the
@@ -253,21 +256,34 @@ cvs.addEventListener('wheel', function (e) {
 var NAMED = ['Enter','Escape','Backspace','Delete','Insert','Tab','Home','End','PageUp','PageDown',
              'ArrowLeft','ArrowRight','ArrowUp','ArrowDown',
              'F1','F2','F3','F4','F5','F6','F7','F8','F9','F10','F11','F12'];
+var heldKeys = Object.create(null);
 window.addEventListener('keydown', function (e) {
   var m = modsof(e);
   if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
-    if ((e.key === 'r' || e.key === 'R') && !textInput) { doReload(); e.preventDefault(); return; }
+    if (e.key === 'r' || e.key === 'R') {
+      send({kind: 'reloadOrType', text: e.key}); e.preventDefault(); return;
+    }
     send({kind: 'type', text: e.key});
     e.preventDefault();
     return;
   }
   if (NAMED.indexOf(e.key) >= 0) { send({kind: 'keydown', key: e.key, mods: m}); e.preventDefault(); return; }
   if ((e.ctrlKey || e.metaKey) && e.key.length === 1) {
+    heldKeys[e.code || e.key] = e.key.toUpperCase();
     send({kind: 'keydown', key: e.key.toUpperCase(), mods: m});
     e.preventDefault();
   }
 });
 window.addEventListener('keyup', function (e) {
+  var held = heldKeys[e.code || e.key];
+  if (held) {
+    delete heldKeys[e.code || e.key];
+    // Release the key we actually pressed, even if a modifier went up first
+    // (Ctrl+A then release Ctrl then A still needs the A keyup).
+    send({kind: 'keyup', key: held, mods: modsof(e)});
+    e.preventDefault();
+    return;
+  }
   if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) return;
   // The chord's release must match its press: a Ctrl+A press goes out as
   // "A" (see keydown), so the release of the same chord is upper-cased too.
@@ -391,7 +407,7 @@ function connectEvents() {
   try {
     var es = new EventSource('/api/events');
     es.addEventListener('frame', function () { tick(); syncStats(); });
-    es.addEventListener('wake', function () { syncStats(); });
+    es.addEventListener('wake', function () { syncStats(); tick(); });
     es.onerror = function () { /* browser retries; tick's backoff covers it */ };
   } catch (e) { /* keep polling */ }
 }

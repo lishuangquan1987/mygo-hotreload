@@ -151,10 +151,15 @@ type host struct {
 	building bool
 	// valueEpoch is the last /api/values epoch applied to this process.
 	valueEpoch int64
-	// frameNotify wakes every connected /api/events stream when the frame
-	// may have changed (reload, view switch, theme). Buffered one: a slow
-	// reader never blocks the producer, and one pending wake is enough.
-	frameNotify chan struct{}
+	// dumpMu serialises state dumps: two concurrent /api/dump requests must
+	// not write the same .tmp file and publish a half-written snapshot.
+	dumpMu sync.Mutex
+	// Event subscribers: each /api/events connection gets its own buffered
+	// channel, so a notification reaches every open page (a single shared
+	// channel would wake only one of them). eventMu is separate from mu
+	// because notifyFrame is called while mu is held.
+	eventMu   sync.Mutex
+	listeners map[chan struct{}]struct{}
 
 	// frameID counts distinct frames served; lastPix is the RGBA of the last
 	// one, so an idle or unchanged UI costs a memcmp instead of a PNG encode.
@@ -197,7 +202,7 @@ func Serve(o Options) error {
 	nav := popNavLog(o.NavFile)
 
 	hp := &host{w: o.Width, h: o.Height, scale: 1, opt: o, started: time.Now(), appW: o.Width, appH: o.Height, maxW: o.Width, maxH: o.Height,
-		frameNotify: make(chan struct{}, 1)}
+		listeners: map[chan struct{}]struct{}{}}
 	hp.views = o.Views
 	t0 := time.Now()
 	tt, err := newTester(o.View, o.Width, o.Height)
@@ -284,7 +289,7 @@ func Serve(o Options) error {
 	// switch and theme changes all wake it; user input already triggers an
 	// immediate frame fetch in the page's own pump.
 	mux.HandleFunc("/api/events", func(rw http.ResponseWriter, r *http.Request) {
-		fl, ok := rw.(http.Flusher)
+		_, ok := rw.(http.Flusher)
 		if !ok {
 			http.Error(rw, "streaming unsupported", http.StatusInternalServerError)
 			return
@@ -292,22 +297,39 @@ func Serve(o Options) error {
 		rw.Header().Set("Content-Type", "text/event-stream")
 		rw.Header().Set("Cache-Control", "no-store")
 		rw.Header().Set("Connection", "keep-alive")
+		events, unsubscribe := hp.subscribeFrames()
+		defer unsubscribe()
+		writeEvent := func(s string) bool {
+			// Each write gets a fresh deadline. A client that stops reading
+			// must not hold a goroutine/ticker forever (or block a broadcast).
+			_ = http.NewResponseController(rw).SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if _, err := io.WriteString(rw, s); err != nil {
+				return false
+			}
+			if err := http.NewResponseController(rw).Flush(); err != nil {
+				return false
+			}
+			return true
+		}
 		// Tell the page to look right away when the stream opens (a new
 		// host after a rebuild may already have a frame waiting).
-		fmt.Fprint(rw, "event: wake\ndata: {}\n\n")
-		fl.Flush()
+		if !writeEvent("event: wake\ndata: {}\n\n") {
+			return
+		}
 		keep := time.NewTicker(15 * time.Second)
 		defer keep.Stop()
 		for {
 			select {
 			case <-r.Context().Done():
 				return
-			case <-hp.frameNotify:
-				fmt.Fprint(rw, "event: frame\ndata: {}\n\n")
-				fl.Flush()
+			case <-events:
+				if !writeEvent("event: frame\ndata: {}\n\n") {
+					return
+				}
 			case <-keep.C:
-				fmt.Fprint(rw, ": keepalive\n\n")
-				fl.Flush()
+				if !writeEvent(": keepalive\n\n") {
+					return
+				}
 			}
 		}
 	})
@@ -372,6 +394,8 @@ func Serve(o Options) error {
 		if !postOnly(rw, r) {
 			return
 		}
+		hp.dumpMu.Lock()
+		defer hp.dumpMu.Unlock()
 		rw.Header().Set("Content-Type", "application/json")
 		saver, ok := o.App.(StateSaver)
 		if !ok || o.StateFile == "" {
@@ -422,10 +446,18 @@ func Serve(o Options) error {
 			fmt.Fprintf(rw, `{"ok":true,"stale":true,"epoch":%d}`, epoch)
 			return
 		}
+		oldValues := values.Load()
+		oldEpoch := hp.valueEpoch
 		applyValues(in.Values)
 		hp.valueEpoch = in.Epoch
+		d, errMsg := hp.reloadLocked()
+		if errMsg != "" {
+			// The current tester is still the old one (reloadLocked keeps it on
+			// failure), so restore the value table and epoch that match it.
+			values.Store(oldValues)
+			hp.valueEpoch = oldEpoch
+		}
 		hp.mu.Unlock()
-		d, errMsg := hp.reload()
 		rw.Header().Set("Content-Type", "application/json")
 		if errMsg != "" {
 			fmt.Fprintf(rw, `{"ok":false,"reason":%q,"reloadMs":%.2f}`, errMsg, float64(d.Microseconds())/1000)
@@ -484,14 +516,27 @@ func Serve(o Options) error {
 		if !postOnly(rw, r) {
 			return
 		}
+		// The extension's Node fetch sends no Origin header. A browser page
+		// from another origin gets rejected here and cannot use a simple
+		// text/plain request to feed the compiler; requiring JSON forces a
+		// CORS preflight, which this handler also refuses.
+		if ct := strings.ToLower(r.Header.Get("Content-Type")); !strings.HasPrefix(ct, "application/json") {
+			http.Error(rw, "Content-Type: application/json required", http.StatusUnsupportedMediaType)
+			return
+		}
+		if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host && origin != "https://"+r.Host {
+			http.Error(rw, "cross-origin buffer offer refused", http.StatusForbidden)
+			return
+		}
 		rw.Header().Set("Content-Type", "application/json")
 		if o.ControlURL == "" {
 			fmt.Fprint(rw, `{"ok":false,"reason":"no control channel"}`)
 			return
 		}
-		body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+		r.Body = http.MaxBytesReader(rw, r.Body, 4<<20)
+		body, err := io.ReadAll(r.Body)
 		if err != nil {
-			http.Error(rw, err.Error(), 400)
+			http.Error(rw, err.Error(), 413)
 			return
 		}
 		resp, err := httpClient.Post(strings.TrimSuffix(o.ControlURL, "/")+"/buffer", "application/json", bytes.NewReader(body))
@@ -499,8 +544,16 @@ func Serve(o Options) error {
 			fmt.Fprintf(rw, `{"ok":false,"reason":%q}`, err.Error())
 			return
 		}
-		resp.Body.Close()
-		fmt.Fprint(rw, `{"ok":true}`)
+		defer resp.Body.Close()
+		reply, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		if resp.StatusCode != http.StatusOK {
+			rw.WriteHeader(resp.StatusCode)
+		}
+		if len(reply) > 0 {
+			_, _ = rw.Write(reply)
+		} else if resp.StatusCode == http.StatusOK {
+			fmt.Fprint(rw, `{"ok":true}`)
+		}
 	})
 	// /api/building is pushed by the tool: true while it compiles.
 	mux.HandleFunc("/api/building", func(rw http.ResponseWriter, r *http.Request) {
@@ -827,6 +880,12 @@ func (hp *host) do(fn func()) time.Duration {
 func (hp *host) reload() (time.Duration, string) {
 	hp.mu.Lock()
 	defer hp.mu.Unlock()
+	return hp.reloadLocked()
+}
+
+// reloadLocked is reload with hp.mu already held. It exists so a value-table
+// update can be committed and rolled back atomically around a rebuild.
+func (hp *host) reloadLocked() (time.Duration, string) {
 	t0 := time.Now()
 	if hp.opt.OnReload != nil {
 		hp.opt.OnReload()
@@ -864,13 +923,32 @@ func (hp *host) reload() (time.Duration, string) {
 	return hp.lastReload, ""
 }
 
-// notifyFrame wakes connected event streams; safe with no listeners or
+func (hp *host) subscribeFrames() (chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	hp.eventMu.Lock()
+	if hp.listeners == nil {
+		hp.listeners = map[chan struct{}]struct{}{}
+	}
+	hp.listeners[ch] = struct{}{}
+	hp.eventMu.Unlock()
+	return ch, func() {
+		hp.eventMu.Lock()
+		delete(hp.listeners, ch)
+		hp.eventMu.Unlock()
+	}
+}
+
+// notifyFrame wakes every connected event stream; safe with no listeners or
 // with a listener that has not drained its previous wake yet.
 func (hp *host) notifyFrame() {
-	select {
-	case hp.frameNotify <- struct{}{}:
-	default:
+	hp.eventMu.Lock()
+	for ch := range hp.listeners {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
 	}
+	hp.eventMu.Unlock()
 }
 
 // switchView rebuilds the view tree around a different view function: the
@@ -1151,35 +1229,20 @@ func (hp *host) clickText(text string) (x, y float32, ok bool) {
 
 // clickTextLocked is clickText for a caller that already holds the lock
 // (the navigation replay: re-locking here would deadlock a non-reentrant
-// mutex). It reports the clicked element's centre from the driver's own
-// rect, when the driver hands one back.
+// mutex). Tester exposes no reliable rectangle for the target ClickLabel picks;
+// x/y are therefore reserved as 0,0 and callers must use ok.
 func (hp *host) clickTextLocked(text string) (x, y float32, ok bool) {
-	centre := func() (float32, float32, bool) {
-		// ClickLabel picks a reachable instance: clipped copies of a row are
-		// listed first and have empty rects, so Find would hand back a dead
-		// one. The rect of the label it clicked is the same element, looked
-		// up again — the first hit with a non-empty rect is it.
-		for _, t := range hp.tt.Texts() {
-			if t != text {
-				continue
-			}
-			if r, ok := hp.tt.Find(t); ok && r.W > 0 && r.H > 0 {
-				return r.X + r.W/2, r.Y + r.H/2, true
-			}
-		}
-		return 0, 0, true // clicked; the rect just was not recoverable
-	}
 	// ClickLabel picks a reachable instance: clipped copies of a row are
 	// listed first and have empty rects, so Find would hand back a dead one.
 	if err := hp.tt.ClickLabel(text); err == nil {
-		return centre()
+		return 0, 0, true
 	}
 	for _, p := range hp.probePoints() {
 		hp.tt.Scroll(p.X, p.Y, 0, -1e6) // rewind to the top
 		step := hp.scrollStep(p)
 		for i := 0; i < 240; i++ {
 			if err := hp.tt.ClickLabel(text); err == nil {
-				return centre()
+				return 0, 0, true
 			}
 			hp.tt.Scroll(p.X, p.Y, 0, step)
 		}
@@ -1252,6 +1315,23 @@ type input struct {
 func (hp *host) input(in input) map[string]any {
 	var d time.Duration
 	ignored := false
+	if in.Kind == "reloadOrType" {
+		// The page cannot know synchronously whether a canvas text field holds
+		// focus (that state lives here, behind the same lock as earlier input).
+		// Decide the r shortcut in one serialized step instead of a stale JS
+		// cache: focused -> type the letter, otherwise ask the page to reload.
+		t0 := time.Now()
+		hp.mu.Lock()
+		if hp.tt.TextInputActive() {
+			hp.tt.Type(in.Text)
+			hp.dirty = true
+			d = time.Since(t0)
+			hp.mu.Unlock()
+			return map[string]any{"eventMs": float64(d.Microseconds()) / 1000, "textInput": true}
+		}
+		hp.mu.Unlock()
+		return map[string]any{"reload": true}
+	}
 	switch in.Kind {
 	case "click":
 		d = hp.do(func() { hp.tt.Click(in.X, in.Y) })
@@ -1296,6 +1376,7 @@ func (hp *host) input(in input) map[string]any {
 	}
 	hp.mu.Lock()
 	hp.dirty = true
+	textInput := hp.tt.TextInputActive()
 	hp.mu.Unlock()
-	return map[string]any{"eventMs": float64(d.Microseconds()) / 1000, "ignored": ignored}
+	return map[string]any{"eventMs": float64(d.Microseconds()) / 1000, "ignored": ignored, "textInput": textInput}
 }

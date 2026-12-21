@@ -368,6 +368,21 @@ func wireHostlib(cfg *config) error {
 		text += "\n" + replaceLine + "\n"
 	}
 	modfile := filepath.Join(cfg.dir, ".mygopreview", "live.mod")
+	sumfile := filepath.Join(cfg.dir, ".mygopreview", "live.sum")
+	// -modfile makes the go command read live.sum instead of go.sum. Without
+	// the project's existing checksums, an offline / sumdb-restricted first
+	// build fails even when every module is already cached.
+	if srcSum, err := os.ReadFile(filepath.Join(cfg.dir, "go.sum")); err == nil {
+		if old, rerr := os.ReadFile(sumfile); rerr != nil || string(old) != string(srcSum) {
+			if err := os.WriteFile(sumfile, srcSum, 0o644); err != nil {
+				return err
+			}
+		}
+	} else if os.IsNotExist(err) {
+		_ = os.Remove(sumfile)
+	} else {
+		return err
+	}
 	if old, err := os.ReadFile(modfile); err == nil && string(old) == text {
 		return nil
 	}

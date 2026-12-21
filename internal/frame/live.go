@@ -14,6 +14,7 @@ package frame
 // placeholder («expr»): runtime values are never invented.
 
 import (
+	"encoding/json"
 	"go/ast"
 	"go/token"
 	"strconv"
@@ -43,6 +44,9 @@ func newCompState() *compState {
 // declareCell registers `name = ui.Local(e, key, init)` as a state cell.
 // init is the literal the view returns from the initializer.
 func (cs *compState) declareCell(name, key, init string) *cell {
+	if c := cs.cellsBy[name]; c != nil {
+		return c
+	}
 	typ := "nil"
 	switch {
 	case init == "":
@@ -71,6 +75,25 @@ func (cs *compState) declareCell(name, key, init string) *cell {
 // cellFor returns the cell a Go variable refers to, or nil.
 func (cs *compState) cellFor(name string) *cell { return cs.cellsBy[name] }
 
+// declareScopedCell gives a local state declaration an identity that survives
+// separate helper invocations and same-name signals in other branches.
+func (sc *scope) declareScopedCell(name, displayKey string, pos token.Pos, init string) *cell {
+	unique := name
+	if sc.cellScope != "" {
+		unique = sc.cellScope + name + "@" + strconv.Itoa(int(pos))
+	} else if sc.state.cellFor(name) != nil {
+		// Same-named declaration in another branch of one view: keep the first
+		// stable name for tests/simple pages, suffix the later declaration.
+		unique = name + "@" + strconv.Itoa(int(pos))
+	}
+	if sc.cellAlias == nil {
+		sc.cellAlias = map[string]string{}
+	}
+	c := sc.state.declareCell(unique, displayKey, init)
+	sc.cellAlias[name] = unique
+	return c
+}
+
 // declareLocal recognises `name := ui.Local(e, key, init)` and registers the
 // cell. The initializer must be a func literal returning a literal; a cell
 // whose initial value is computed is still declared (with null) so reads of
@@ -91,16 +114,14 @@ func (w *walker) declareLocal(name string, rhs ast.Expr, sc *scope) bool {
 	init := "null"
 	if fn, ok := call.Args[2].(*ast.FuncLit); ok && len(fn.Body.List) == 1 {
 		if ret, ok := fn.Body.List[0].(*ast.ReturnStmt); ok && len(ret.Results) == 1 {
-			if v, ok := w.expr(ret.Results[0], sc); ok {
-				init = v
-			}
+			init = w.initialValue(ret.Results[0], sc)
 		}
 	}
 	k, _ := strconv.Unquote(key)
 	if sc.state == nil {
 		return false
 	}
-	sc.state.declareCell(name, k, init)
+	sc.declareScopedCell(name, k, call.Pos(), init)
 	return true
 }
 
@@ -138,6 +159,9 @@ func (w *walker) expr(e ast.Expr, sc *scope) (js string, ok bool) {
 		case "nil":
 			return "null", true
 		}
+		if v, ok := sc.jsLocal(x.Name); ok {
+			return v, true
+		}
 		if c := sc.cellFor(x.Name); c != nil {
 			return c.name, true
 		}
@@ -146,6 +170,11 @@ func (w *walker) expr(e ast.Expr, sc *scope) (js string, ok bool) {
 		// the same lazy-claim rule a struct-field signal follows.
 		if c := w.packageSignalCell(x.Name, sc); c != nil {
 			return c.name, true
+		}
+		if v, ok := w.a.staticInit(x); ok {
+			// A named constant keeps its type: bool false must be the JSON
+			// boolean, not the truthy JS string "false".
+			return v, true
 		}
 		if v, ok := evalExpr(e, sc, w); ok {
 			// A constant (enum, theme token) the static evaluator knows.
@@ -273,7 +302,9 @@ func (w *walker) callExpr(c *ast.CallExpr, sc *scope) (string, bool) {
 }
 
 // sprintf compiles fmt.Sprintf(format, args...) with a literal format:
-// %s/%v → string interpolation, %d → number.
+// %s/%v → string interpolation, %d → number. Only unadorned verbs are
+// compiled; a width/flag/precision (which would need JS formatting logic) is
+// left as the honest placeholder rather than displayed with wrong text.
 func (w *walker) sprintf(args []ast.Expr, sc *scope) (string, bool) {
 	if len(args) == 0 {
 		return "", false
@@ -286,16 +317,23 @@ func (w *walker) sprintf(args []ast.Expr, sc *scope) (string, bool) {
 	var parts []string
 	ai := 1
 	lit := ""
-	for i := 0; i < len(f); i++ {
-		if f[i] != '%' || i+1 >= len(f) {
+	for i := 0; i < len(f); {
+		if f[i] != '%' {
 			lit += string(f[i])
+			i++
 			continue
 		}
-		verb := f[i+1]
-		i++
+		spec, verb, next, ok := formatSpecAt(f, i)
+		if !ok {
+			return "", false
+		}
+		i = next
 		if verb == '%' {
 			lit += "%"
 			continue
+		}
+		if spec != "%"+string(rune(verb)) || (verb != 's' && verb != 'v' && verb != 'd') {
+			return "", false
 		}
 		if ai >= len(args) {
 			return "", false
@@ -309,6 +347,9 @@ func (w *walker) sprintf(args []ast.Expr, sc *scope) (string, bool) {
 		// this output would end the Go raw string that holds the runtime.
 		parts = append(parts, strconv.Quote(lit), "("+a+")")
 		lit = ""
+	}
+	if ai != len(args) {
+		return "", false
 	}
 	parts = append(parts, strconv.Quote(lit))
 	return strings.Join(parts, "+"), true
@@ -383,9 +424,13 @@ func (w *walker) stmtJS(st ast.Stmt, sc *scope) (string, bool) {
 						return js, true
 					}
 				}
-				if strings.HasPrefix(sel.Sel.Name, "Message") {
-					if len(call.Args) >= 2 {
-						if t, ok := w.expr(call.Args[1], sc); ok {
+				if sel.Sel.Name == "Message" {
+					idx := 0
+					if len(call.Args) > 0 && w.isContextArg(call.Args[0], sc) {
+						idx = 1 // v0 form: ant.Message(c, "text", opts...)
+					}
+					if idx < len(call.Args) {
+						if t, ok := w.expr(call.Args[idx], sc); ok {
 							return "M.toast(" + t + ")", true
 						}
 					}
@@ -435,12 +480,27 @@ func (w *walker) declareSignal(name string, rhs ast.Expr, sc *scope) bool {
 	}
 	init := "null"
 	if len(call.Args) == 1 {
-		if v, ok := w.expr(call.Args[0], sc); ok {
-			init = v
+		init = w.initialValue(call.Args[0], sc)
+	}
+	sc.declareScopedCell(name, name, call.Pos(), init)
+	return true
+}
+
+// initialValue returns a JSON-encoded compile-time value for a state cell.
+// It never embeds an arbitrary JavaScript expression in data-state (which
+// would be invalid JSON and stop the entire page runtime).
+func (w *walker) initialValue(expr ast.Expr, sc *scope) string {
+	if w.a != nil {
+		if v, ok := w.a.staticInit(expr); ok {
+			return v
 		}
 	}
-	sc.state.declareCell(name, name, init)
-	return true
+	if v, ok := w.expr(expr, sc); ok && json.Valid([]byte(v)) {
+		// Type info is unavailable in some unit tests; simple literal JS that
+		// is also JSON (false, "x", 3, null) remains usable.
+		return v
+	}
+	return "null"
 }
 
 // packageSignalCell claims a package-level signal cell lazily: `clicks` is
@@ -473,15 +533,21 @@ func (w *walker) signalCell(sig ast.Expr, sc *scope) *cell {
 			if c := sc.cellFor(key); c != nil {
 				return c
 			}
-			if init, wired := w.a.signals[key]; wired {
-				return sc.state.declareCell(key, key, init)
+			// Match constructor-wired fields by declared type identity first:
+			// the owner variable name in a constructor is not the receiver name
+			// in the view, and a bare field name must never become a Signal.
+			if sc.pkg != nil && sc.pkg.TypesInfo != nil {
+				if sel, ok := sc.pkg.TypesInfo.Selections[x]; ok && sel != nil {
+					canonical := fieldSignalKey(sel.Recv(), x.Sel.Name)
+					if init, wired := w.a.fieldSignals[canonical]; wired {
+						return sc.state.declareCell(canonical, canonical, init)
+					}
+				}
 			}
-			// The constructor wired the field through a composite literal
-			// whose receiver spelling differs from this view's receiver
-			// name (App.page wired as "app.page", read here as "a.page"):
-			// fall back to the bare-field key discoverSignals also records.
-			if init, wired := w.a.signals[x.Sel.Name]; wired {
-				return sc.state.declareCell(key, key, init)
+			if sc.pkg == nil || sc.pkg.TypesInfo == nil {
+				if init, wired := w.a.signals[key]; wired {
+					return sc.state.declareCell(key, key, init)
+				}
 			}
 		}
 	}
@@ -517,7 +583,7 @@ func (w *walker) signalMethod(call *ast.CallExpr, sc *scope) (string, bool) {
 					if fn.Type.Params != nil && len(fn.Type.Params.List) > 0 && len(fn.Type.Params.List[0].Names) > 0 {
 						param = fn.Type.Params.List[0].Names[0].Name
 					}
-					sub := &scope{parent: sc, vars: map[string]*Node{}, a: sc.a, pkg: sc.pkg, state: sc.state, ctxVar: sc.ctxVar}
+					sub := &scope{parent: sc, vars: map[string]*Node{}, a: sc.a, pkg: sc.pkg, state: sc.state, ctxVar: sc.ctxVar, jsLocals: sc.jsLocals}
 					if param != "" {
 						sub.vars[param] = &Node{Kind: "data", Tag: "cell"}
 						sub.vars[param].Attr = map[string]string{"cell": c.name}
@@ -658,11 +724,28 @@ func (sc *scope) cellFor(name string) *cell {
 	if sc == nil || sc.state == nil {
 		return nil
 	}
+	for cur := sc; cur != nil; cur = cur.parent {
+		if key, ok := cur.cellAlias[name]; ok {
+			name = key
+			break
+		}
+	}
 	return sc.state.cellFor(name)
 }
 
 // jsSafe turns a Go-side cell key into a JS identifier fragment: struct
 // signal keys carry a dot (a.page), which an identifier cannot.
 func jsSafe(name string) string {
-	return strings.NewReplacer(".", "_", "[", "_", "]", "_").Replace(name)
+	var b strings.Builder
+	for _, r := range name {
+		if r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "cell"
+	}
+	return b.String()
 }

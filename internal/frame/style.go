@@ -601,6 +601,8 @@ func paddingOf(args []ast.Expr, sc *scope, w *walker) string {
 		return vals[0]
 	case 2:
 		return vals[0] + " " + vals[1]
+	case 3:
+		return vals[0] + " " + vals[1] + " " + vals[2]
 	case 4:
 		return strings.Join(vals, " ")
 	default:
@@ -653,9 +655,157 @@ func evalExpr(e ast.Expr, sc *scope, w *walker) (string, bool) {
 				return la + ra, true
 			}
 		}
+	case *ast.UnaryExpr:
+		v, ok := evalExpr(x.X, sc, w)
+		if !ok {
+			return "", false
+		}
+		switch x.Op {
+		case token.ADD:
+			return v, true
+		case token.SUB:
+			if f, err := strconv.ParseFloat(v, 64); err == nil {
+				return strconv.FormatFloat(-f, 'f', -1, 64), true
+			}
+		}
 	case *ast.CallExpr:
 		// Theme helpers: Space(n) → n*4px; sizes are pure arithmetic.
 		if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
+			// The v1 style package constructs typed colors/lengths/edges:
+			// s.Background(s.Hex("#fff")), s.Width(s.Percent(50)),
+			// s.Padding(s.Pad(8, 12)), s.Top(s.Offset(-6)). These are the
+			// expressions designers write most; evaluate them, don't drop
+			// the whole style because its argument is a call.
+			isStyle := sc == nil || sc.pkg == nil || sc.pkg.TypesInfo == nil
+			if !isStyle {
+				if obj, ok := sc.pkg.TypesInfo.Uses[sel.Sel]; ok {
+					if fn, ok := obj.(*types.Func); ok && fn.Pkg() != nil {
+						isStyle = strings.HasSuffix(fn.Pkg().Path(), "/style")
+					}
+				}
+			}
+			if isStyle {
+				switch sel.Sel.Name {
+				case "Hex":
+					if v, ok := evalExpr(arg0(x), sc, w); ok && strings.HasPrefix(v, "#") {
+						return v, true
+					}
+					return "", false
+				case "Percent":
+					if v, ok := evalExpr(arg0(x), sc, w); ok {
+						if f, err := strconv.ParseFloat(v, 64); err == nil {
+							return strconv.FormatFloat(-1000000-f, 'f', -1, 64), true
+						}
+					}
+					return "", false
+				case "Offset":
+					if v, ok := evalExpr(arg0(x), sc, w); ok {
+						return v, true
+					}
+					return "", false
+				case "Px":
+					if v, ok := evalExpr(arg0(x), sc, w); ok {
+						if f, err := strconv.ParseFloat(v, 64); err == nil {
+							if f <= 0 {
+								return "0", true
+							}
+							return v, true
+						}
+					}
+					return "", false
+				case "Pad":
+					vals := make([]string, 0, 4)
+					for _, a := range x.Args {
+						if v, ok := evalExpr(a, sc, w); ok {
+							vals = append(vals, px(v))
+						} else {
+							return "", false
+						}
+					}
+					if len(vals) == 0 {
+						return "0px", true
+					}
+					if len(vals) > 4 {
+						vals = vals[:4]
+					}
+					return strings.Join(vals, " "), true
+				case "RGB", "RGBA":
+					need := 3
+					if sel.Sel.Name == "RGBA" {
+						need = 4
+					}
+					if len(x.Args) != need {
+						return "", false
+					}
+					comp := make([]int, 3)
+					for i := 0; i < 3; i++ {
+						v, ok := evalExpr(x.Args[i], sc, w)
+						if !ok {
+							return "", false
+						}
+						n, err := strconv.ParseUint(strings.TrimSpace(v), 0, 8)
+						if err != nil || n > 255 {
+							return "", false
+						}
+						comp[i] = int(n)
+					}
+					if sel.Sel.Name == "RGBA" {
+						a, ok := evalExpr(x.Args[3], sc, w)
+						if !ok {
+							return "", false
+						}
+						if _, err := strconv.ParseFloat(strings.TrimSpace(a), 64); err != nil {
+							return "", false
+						}
+						return fmt.Sprintf("rgba(%d,%d,%d,%s)", comp[0], comp[1], comp[2], a), true
+					}
+					return fmt.Sprintf("#%02x%02x%02x", comp[0], comp[1], comp[2]), true
+				case "LightDark":
+					if v, ok := evalExpr(arg0(x), sc, w); ok {
+						return v, true // light value; the static wireframe cannot switch themes
+					}
+					return "", false
+				case "Round":
+					vals := make([]string, 0, 4)
+					for _, a := range x.Args {
+						if v, ok := evalExpr(a, sc, w); ok {
+							vals = append(vals, px(v))
+						} else {
+							return "", false
+						}
+					}
+					if len(vals) == 0 {
+						return "0px", true
+					}
+					return strings.Join(vals, " "), true
+				case "Oklch":
+					parts := make([]string, 0, 3)
+					for _, a := range x.Args {
+						if v, ok := evalExpr(a, sc, w); ok {
+							parts = append(parts, v)
+						} else {
+							return "", false
+						}
+					}
+					if len(parts) == 3 {
+						return "oklch(" + strings.Join(parts, " ") + ")", true
+					}
+					return "", false
+				case "P3":
+					parts := make([]string, 0, 3)
+					for _, a := range x.Args {
+						if v, ok := evalExpr(a, sc, w); ok {
+							parts = append(parts, v)
+						} else {
+							return "", false
+						}
+					}
+					if len(parts) == 3 {
+						return "color(display-p3 " + strings.Join(parts, " ") + ")", true
+					}
+					return "", false
+				}
+			}
 			if sel.Sel.Name == "Space" {
 				if v, ok := evalExpr(arg0(x), sc, w); ok {
 					return mul(v, "4"), true
@@ -681,15 +831,10 @@ func evalExpr(e ast.Expr, sc *scope, w *walker) (string, bool) {
 				}
 			}
 			if len(parts) >= 1 {
-				f := parts[0]
-				for _, s := range parts[1:] {
-					repl, ok := sprintfVerb(f, s)
-					if !ok {
-						return "", false // a verb we do not reproduce: stay honest
-					}
-					f = repl
+				if f, ok := sprintfStatic(parts[0], parts[1:]); ok {
+					return f, true
 				}
-				return f, true
+				return "", false
 			}
 		}
 	case *ast.SelectorExpr:
@@ -714,76 +859,121 @@ func arg0(call *ast.CallExpr) ast.Expr {
 	return nil
 }
 
-// sprintfVerb replaces the FIRST format verb in f with s, parsed properly:
-// flags/width/precision are consumed, so "%02d items" consumes "%02d" —
-// and a numeric argument is zero-padded to the width, as %02d renders it.
-// ok is false for verbs whose rendering a wireframe cannot reproduce (the
-// caller then refuses the whole Sprintf).
+// formatSpecAt parses the format directive starting at f[i] (a '%'). It returns
+// the directive spelling, its verb and the index after it. A '*' width or
+// precision (which needs another argument) is rejected.
+func formatSpecAt(f string, i int) (spec string, verb byte, next int, ok bool) {
+	if i < 0 || i >= len(f) || f[i] != '%' {
+		return "", 0, 0, false
+	}
+	j := i + 1
+	if j >= len(f) {
+		return "", 0, 0, false
+	}
+	if f[j] == '%' {
+		return "%%", '%', j + 1, true
+	}
+	for j < len(f) && strings.ContainsRune("-+# 0", rune(f[j])) {
+		j++
+	}
+	for j < len(f) && f[j] >= '0' && f[j] <= '9' {
+		j++
+	}
+	if j < len(f) && f[j] == '.' {
+		j++
+		for j < len(f) && f[j] >= '0' && f[j] <= '9' {
+			j++
+		}
+	}
+	if j >= len(f) {
+		return "", 0, 0, false // malformed trailing '%'
+	}
+	if f[j] == '*' {
+		return "", 0, 0, false
+	}
+	return f[i : j+1], f[j], j + 1, true
+}
+
+// sprintfStatic renders a fully constant fmt.Sprintf, including escaped %%
+// as one literal percent (the old per-verb replacement left "100%% of 50").
+func sprintfStatic(f string, vals []string) (string, bool) {
+	var out strings.Builder
+	ai := 0
+	for i := 0; i < len(f); {
+		if f[i] != '%' {
+			out.WriteByte(f[i])
+			i++
+			continue
+		}
+		spec, verb, next, ok := formatSpecAt(f, i)
+		if !ok {
+			return "", false
+		}
+		if verb == '%' {
+			out.WriteByte('%')
+			i = next
+			continue
+		}
+		if ai >= len(vals) {
+			return "", false
+		}
+		var rendered string
+		switch verb {
+		case 'd':
+			n, err := strconv.ParseInt(strings.TrimSpace(vals[ai]), 10, 64)
+			if err != nil {
+				return "", false
+			}
+			rendered = fmt.Sprintf(spec, n)
+		case 's', 'v':
+			rendered = fmt.Sprintf(spec, vals[ai])
+		default:
+			return "", false
+		}
+		out.WriteString(rendered)
+		ai++
+		i = next
+	}
+	if ai != len(vals) {
+		return "", false
+	}
+	return out.String(), true
+}
+
+// sprintfVerb replaces the FIRST argument-consuming format directive in f with
+// s. Rendering uses Go's fmt so flags/width/sign/zero-padding agree with the
+// real program (e.g. %+05d of -5 is "-0005"). ok is false for verbs whose
+// rendering a wireframe cannot reproduce (the caller refuses the whole
+// Sprintf rather than producing wrong text).
 func sprintfVerb(f, s string) (string, bool) {
 	for i := 0; i < len(f); i++ {
 		if f[i] != '%' {
 			continue
 		}
-		j := i + 1
-		// flags
-		flagStart := j
-		for j < len(f) && strings.ContainsRune("-+ #", rune(f[j])) {
-			j++
+		spec, verb, next, ok := formatSpecAt(f, i)
+		if !ok {
+			return "", false
 		}
-		// width (digits or *)
-		widthStart, widthEnd := j, j
-		for j < len(f) && f[j] >= '0' && f[j] <= '9' {
-			j++
+		if verb == '%' {
+			i = next - 1
+			continue // escaped percent; it consumes no argument
 		}
-		widthEnd = j
-		// precision
-		precStart, precEnd := j, j
-		if j < len(f) && f[j] == '.' {
-			j++
-			precStart = j
-			for j < len(f) && f[j] >= '0' && f[j] <= '9' {
-				j++
+		var rendered string
+		switch verb {
+		case 'd':
+			n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+			if err != nil {
+				return "", false
 			}
-			precEnd = j
-		}
-		if j >= len(f) {
-			return "", false // trailing '%': malformed
-		}
-		switch f[j] {
-		case 'v', 's', 'd':
-			out := s
-			if widthEnd > widthStart && f[j] != 's' {
-				if n, err := strconv.Atoi(s); err == nil {
-					// width present: zero-pad (the common %02d case); an
-					// explicit '-' flag left-pads with spaces instead
-					w, werr := strconv.Atoi(f[widthStart:widthEnd])
-					if werr == nil && len(out) < w {
-						if strings.ContainsRune(f[flagStart:widthStart], '-') {
-							// left-align: pad with spaces after
-							out = s + strings.Repeat(" ", w-len(out))
-						} else if n >= 0 || f[flagStart:widthStart] != "" {
-							out = strings.Repeat("0", w-len(out)) + out
-							if n < 0 {
-								out = "-" + strings.Repeat("0", w-len(out)-1) + s[1:]
-							}
-						} else {
-							out = strings.Repeat("0", w-len(out)) + out
-						}
-					}
-				}
-			}
-			_ = precStart
-			_ = precEnd
-			return f[:i] + out + f[j+1:], true
-		case '%':
-			// "%%" is an escaped percent: keep scanning after it
-			i = j
-			continue
+			rendered = fmt.Sprintf(spec, n)
+		case 's', 'v':
+			rendered = fmt.Sprintf(spec, s)
 		default:
 			return "", false // %q, %x, %t, …: not reproduced
 		}
+		return f[:i] + rendered + f[next:], true
 	}
-	return "", false // no verb found: argument count mismatch
+	return "", false // no argument-consuming verb: argument count mismatch
 }
 
 // mul returns a*b as a decimal string (used by Space(n)=n*Spacing).

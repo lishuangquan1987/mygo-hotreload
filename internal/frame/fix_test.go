@@ -111,7 +111,7 @@ var d = ui.NewSignal("quoted \"inner\"")
 		// The backtick literal holds a real newline (the fixture concatenates
 		// it through an interpreted string), so the JSON encoding is \n.
 		"a": `"raw\nstring"`,
-		"b": `"x"`, // rune → JSON string
+		"b": "120", // rune is an integer constant
 		"c": "42",  // numeric passes through
 		"d": `"quoted \"inner\""`,
 	} {

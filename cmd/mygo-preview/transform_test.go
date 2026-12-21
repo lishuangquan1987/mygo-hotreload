@@ -3,6 +3,8 @@ package main
 import (
 	"go/parser"
 	"go/token"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -134,14 +136,14 @@ func TestTransformMainDropsWindowCallbackWithRun(t *testing.T) {
 	src := `package main
 
 import (
-	"example.com/app/window"
+	"github.com/egoist/mygo/ui"
 
 	"github.com/egoist/mygo"
 )
 
 func main() {
 	mygo.App.WhenReady(func() {
-		window.Open()
+		ui.Open()
 		mygo.App.Run()
 	})
 }
@@ -160,7 +162,7 @@ func main() {
 	if strings.Contains(got, "mygo.App.WhenReady") || strings.Contains(got, "window.Open") {
 		t.Errorf("window setup should be dropped:\n%s", got)
 	}
-	if strings.Contains(got, "app/window") {
+	if strings.Contains(got, "github.com/egoist/mygo/ui") {
 		t.Errorf("orphan import not pruned:\n%s", got)
 	}
 	if info.Kept != 0 {
@@ -178,35 +180,177 @@ func TestTransformMainPrunesVersionedImport(t *testing.T) {
 import (
 	"log"
 
-	yaml "gopkg.in/yaml.v2"
+	"github.com/foo/bar/v2"
 )
 
 func main() {
-	var data map[string]any
-	log.Print(yaml.Marshal(data))
+	log.Print(bar.Get())
 	mygo.App.Run()
 }
 `
-	_, _, err := transformMain([]byte(src), "main.go")
+	out, _, err := transformMain([]byte(src), "main.go")
 	if err != nil {
 		t.Fatalf("transform: %v", err)
+	}
+	if !strings.Contains(string(out), `"github.com/foo/bar/v2"`) {
+		t.Fatalf("used versioned import was pruned:\n%s", out)
 	}
 }
 
 func TestImportIdent(t *testing.T) {
 	cases := map[string]string{
-		"gopkg.in/yaml.v2":        "yaml",
-		"gopkg.in/yaml.v3":        "yaml",
+		"gopkg.in/yaml.v2":         "yaml",
+		"gopkg.in/yaml.v3":         "yaml",
 		"github.com/go-jwt/jwt.v3": "jwt",
-		"net/url":                 "url",
-		"text/template":           "template",
-		"example.com/app/samples": "samples",
-		"mygo.dev/my.pkg":         "my.pkg", // a non-version tail stays put
+		"net/url":                  "url",
+		"text/template":            "template",
+		"example.com/app/samples":  "samples",
+		"mygo.dev/my.pkg":          "pkg",
+		"github.com/foo/go-bar/v2": "bar",
 	}
 	for in, want := range cases {
 		if got := importIdent(in); got != want {
 			t.Errorf("importIdent(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestTransformMainKeepsImportWithDifferentPackageClause(t *testing.T) {
+	dir := t.TempDir()
+	pkgDir := filepath.Join(dir, "pkgdir")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/namecheck\n\ngo 1.27\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "hello.go"), []byte("package sample\n\nfunc Hello() string { return \"hi\" }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := []byte("package main\n\nimport \"example.com/namecheck/pkgdir\"\n\nfunc main() { println(sample.Hello()) }\n")
+	mainPath := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(mainPath, src, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := transformMain(src, mainPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), `"example.com/namecheck/pkgdir"`) {
+		t.Fatalf("needed import was pruned although its package clause is sample:\n%s", out)
+	}
+}
+
+func TestTransformMainKeepsImportInSubdirectoryMain(t *testing.T) {
+	dir := t.TempDir()
+	pkgDir := filepath.Join(dir, "pkgdir")
+	cmdDir := filepath.Join(dir, "cmd", "tool")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cmdDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/submain\n\ngo 1.27\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "hello.go"), []byte("package sample\n\nfunc Hello() string { return \"hi\" }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := []byte("package main\n\nimport \"example.com/submain/pkgdir\"\n\nfunc main() { println(sample.Hello()) }\n")
+	mainPath := filepath.Join(cmdDir, "main.go")
+	if err := os.WriteFile(mainPath, src, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := transformMain(src, mainPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), `"example.com/submain/pkgdir"`) {
+		t.Fatalf("needed import was pruned in a subdirectory main:\n%s", out)
+	}
+}
+
+func TestTransformMainRetriesImportAfterNegativeLookup(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/retryname\n\ngo 1.27\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := []byte("package main\n\nimport \"example.com/retryname/later\"\n\nfunc main() { println(sample.Hello()) }\n")
+	mainPath := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(mainPath, src, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := transformMain(src, mainPath); err != nil {
+		t.Fatal(err)
+	}
+	// Package shows up after the first failed name lookup: a later save must
+	// retry rather than stay poisoned by a cached negative.
+	later := filepath.Join(dir, "later")
+	if err := os.MkdirAll(later, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(later, "hello.go"), []byte("package sample\n\nfunc Hello() string { return \"hi\" }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := transformMain(src, mainPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), `"example.com/retryname/later"`) {
+		t.Fatalf("import stayed pruned after dependency became available:\n%s", out)
+	}
+}
+
+func TestTransformMainUsesRealImportNameDespiteHeuristicCollision(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/heuristicname\n\ngo 1.27\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pkgDir := filepath.Join(dir, "ant-mobile")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "exit.go"), []byte("package antmobile\n\nfunc ExitCode() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := []byte(`package main
+
+import (
+	"os"
+	"example.com/heuristicname/ant-mobile"
+)
+
+func main() {
+	mobile := 1
+	_ = mobile
+	os.Exit(antmobile.ExitCode())
+}
+`)
+	mainPath := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(mainPath, src, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := transformMain(src, mainPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), `ant-mobile`) {
+		t.Fatalf("unused differently-named import survived because its guessed name collided with a local:\n%s", out)
+	}
+	if !strings.Contains(string(out), "mobile := 1") {
+		t.Fatalf("unrelated local was pruned:\n%s", out)
+	}
+}
+
+func TestTransformMainKeepsImportWhenNameResolutionFails(t *testing.T) {
+	src := []byte("package main\n\nimport \"example.com/no-such-package/strange\"\n\nfunc main() { println(strange.Hello()) }\n")
+	out, _, err := transformMain(src, "main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), `"example.com/no-such-package/strange"`) {
+		t.Fatalf("unresolved import was deleted as if unused:\n%s", out)
 	}
 }
 
@@ -239,7 +383,7 @@ func TestSplitList(t *testing.T) {
 
 func TestSlug(t *testing.T) {
 	cases := map[string]string{
-		"IDE 风格":   "IDE",
+		"IDE 风格":     "IDE",
 		"TreeSelect": "TreeSelect",
 		"a b/c":      "a-b-c",
 	}

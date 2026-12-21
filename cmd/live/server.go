@@ -36,20 +36,28 @@ type backend struct {
 	addr string
 	cmd  *exec.Cmd
 	gen  int
+	once sync.Once
 }
 
 func (b *backend) stop() {
 	if b == nil || b.cmd == nil || b.cmd.Process == nil {
 		return
 	}
-	_ = b.cmd.Process.Kill()
-	_, _ = b.cmd.Process.Wait()
+	b.once.Do(func() {
+		_ = b.cmd.Process.Kill()
+		_, _ = b.cmd.Process.Wait()
+	})
 }
 
 type server struct {
 	cfg *config
 
-	mu         sync.Mutex
+	mu sync.Mutex
+	// lifeMu serialises apply() and shutdown(): shutdown must not os.Exit
+	// while a renderer is being spawned, and a post-quit apply must not start
+	// another one. Lock order is lifeMu -> mu.
+	lifeMu     sync.Mutex
+	quitting   bool
 	cur        *backend
 	starting   *backend // the renderer currently being started by apply()
 	state      string   // boot | building | ready | applying | failed | idle
@@ -267,7 +275,13 @@ func (s *server) compile(gen int) (string, string, error) {
 // must answer before the proxy is repointed, so the gap is invisible: at no
 // point is there no backend.
 func (s *server) apply() {
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
 	s.mu.Lock()
+	if s.quitting {
+		s.mu.Unlock()
+		return
+	}
 	if s.applying {
 		s.mu.Unlock()
 		return
@@ -620,18 +634,21 @@ func (s *server) handleQuit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) shutdown() {
-	// Best effort: a renderer may be mid-start (apply in flight) while we are
-	// told to quit (e.g. q pressed during a swap). Stop whatever is tracked
-	// before os.Exit, or the just-started process would survive as an orphan
-	// holding its port.
+	// Wait for an apply that is already spawning a renderer, then prevent any
+	// later one. Both backend fields are snapshotted under mu; a backend can
+	// be present in cur and starting at once, so stop is idempotent.
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
 	s.mu.Lock()
+	s.quitting = true
+	cur := s.cur
 	starting := s.starting
 	s.starting = nil
 	s.mu.Unlock()
-	if b := s.current(); b != nil {
-		b.stop()
+	if cur != nil {
+		cur.stop()
 	}
-	if starting != nil && starting != s.current() {
+	if starting != nil && starting != cur {
 		starting.stop()
 	}
 	s.mu.Lock()

@@ -14,6 +14,7 @@ its child builds get refused by the sandbox's job object (see AGENTS.md).
 import os
 import json
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -27,6 +28,16 @@ DEMO = PROJECT / "samples" / "button" / "demo.go"
 SESSION = PROJECT / ".mygopreview" / "session.json"
 LOG = ROOT / ".tmp" / "bench.log"
 MARKERS = ("设计值已热更新", "就地替换", "重建完成", "视图已重建")
+
+
+def kill_pid(pid):
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+    else:
+        try:
+            os.kill(int(pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
 OLD = 'ant.Button("保存", ant.Primary()'
 NEW_TEXT = 'ant.Button("储存", ant.Primary()'   # literal edit: runtime value swap
 # A structural edit (new declaration before a demo func) forces a compile
@@ -130,7 +141,7 @@ def main():
             s = {}
         for pid in (s.get("manager"), s.get("pid")):
             if pid:
-                subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+                kill_pid(pid)
 
 
 if __name__ == "__main__":

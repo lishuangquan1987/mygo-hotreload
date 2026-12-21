@@ -214,19 +214,17 @@ shot.addEventListener('wheel', function(e){
 
 window.addEventListener('keydown', function(e){
   var m = modsof(e);
-  // esc arms a latch: the next plain r is typed into the app instead of
+  // Esc arms a latch: the next plain r is typed into the app instead of
   // applying a build (a text field holds the focus). Any other key disarms.
   if (e.key==='Escape' && !e.ctrlKey && !e.altKey && !e.metaKey) {
     escArmed = true;
-  } else {
-    escArmed = false;
-  }
-  if (escArmed && e.key==='Escape') {
     send({kind:'keydown', key:'Escape', mods:m}); e.preventDefault(); return;
   }
-  if (!escArmed && (e.key==='r'||e.key==='R') && !e.ctrlKey && !e.altKey && !e.metaKey && e.key.length===1) {
+  if (escArmed && (e.key==='r'||e.key==='R') && !e.ctrlKey && !e.altKey && !e.metaKey && e.key.length===1) {
+    escArmed = false;
     send({kind:'type', text:e.key}); e.preventDefault(); return;
   }
+  escArmed = false;
   // apply: r (or ctrl/cmd+r for a forced rebuild+apply)
   if ((e.key==='r'||e.key==='R') && !e.altKey) {
     apply(); e.preventDefault(); return;

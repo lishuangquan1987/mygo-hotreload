@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -81,6 +82,10 @@ type gen struct {
 	// unchanged content is not rewritten (keeps Go build cache hits).
 	lastMainOut []byte
 	lastEntry   []byte
+	// entryConfig is the config snapshot the last generated entry was built
+	// from. Prebuild needs it to regenerate an entry when a buffered main.go
+	// changes window dimensions or removes func main.
+	entryConfig *config
 	// pre is the editor-driven speculative build cache (see prebuild.go).
 	// preEpoch changes whenever the saved sources or base overlay change:
 	// a speculative build started against an older epoch is discarded
@@ -193,11 +198,6 @@ func (g *gen) setupApp(cfg *config, p *project) error {
 		p.mainFile: mainDst,
 		filepath.Join(p.pkgDir, "zz_preview_entry.go"): entryDst,
 	}}
-	g.srcMu.Lock()
-	g.baseOverlay = ov.Replace
-	g.transformedMain = p.mainFile
-	g.preEpoch++
-	g.srcMu.Unlock()
 	b, err := json.MarshalIndent(ov, "", "  ")
 	if err != nil {
 		return err
@@ -205,9 +205,19 @@ func (g *gen) setupApp(cfg *config, p *project) error {
 	if err := os.WriteFile(g.overlay, b, 0o644); err != nil {
 		return err
 	}
-	g.target = packagePattern(g.root, p.pkgDir)
-	g.views = p.allViews(p.parsed)
-	g.crossViews = collectCrossViews(g.root, p.path, p.pkgDir)
+	target := packagePattern(g.root, p.pkgDir)
+	views := p.allViews(p.parsed)
+	crossViews := collectCrossViews(g.root, p.path, p.pkgDir)
+	cfgSnap := *cfg
+	g.srcMu.Lock()
+	g.baseOverlay = ov.Replace
+	g.transformedMain = p.mainFile
+	g.preEpoch++
+	g.target = target
+	g.views = views
+	g.crossViews = crossViews
+	g.entryConfig = &cfgSnap
+	g.srcMu.Unlock()
 	return nil
 }
 
@@ -224,18 +234,21 @@ func (g *gen) setupLib(cfg *config, p *project) error {
 	if err := os.WriteFile(g.overlay, []byte(`{"Replace":{}}`), 0o644); err != nil {
 		return err
 	}
-	g.baseOverlay = map[string]string{}
-	g.transformedMain = ""
 	src := g.libEntry(cfg, p)
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), src, 0o644); err != nil {
 		return err
 	}
+	// Do NOT reset the instrumentation state here every round: the library
+	// entry is regenerated on every tick, but the running host still has the
+	// value table from the last build and needs manifest/instOverlay for the
+	// design-value fast path.
+	g.srcMu.Lock()
+	g.baseOverlay = map[string]string{}
+	g.transformedMain = ""
 	g.target = "./.mygopreview/lib"
 	g.views = p.allViews(p.parsed)
-	g.instOverlay = nil
-	g.manifest = nil
-	g.instrumented = false
-	g.instStamp = ""
+	g.preEpoch++ // the generated entry may have changed; discard old prebuilds
+	g.srcMu.Unlock()
 	return nil
 }
 
@@ -257,8 +270,10 @@ func (g *gen) rewriteEntry(cfg *config) error {
 		return err
 	}
 	g.lastEntry = append(g.lastEntry[:0], entry...)
+	cfgSnap := *cfg
 	g.srcMu.Lock()
 	g.preEpoch++
+	g.entryConfig = &cfgSnap
 	g.srcMu.Unlock()
 	// Keep the overlay in sync with the regenerated entry.
 	replace := g.instOverlay
@@ -615,6 +630,10 @@ func (g *gen) supervise(cfg *config) error {
 	cfg.control = g.startControl()
 	g.noValues = cfg.noValues
 	if g.pre == nil {
+		// The cache is process-local (in memory), so on-disk leftovers from a
+		// previous run are unreachable dead weight.
+		_ = os.RemoveAll(filepath.Join(g.dir, "prebuild"))
+		_ = os.RemoveAll(filepath.Join(g.dir, "adopted"))
 		g.pre = newPrebuildState()
 		defer g.stopPrebuild()
 	}
@@ -687,41 +706,22 @@ func (g *gen) supervise(cfg *config) error {
 		// compile, no restart, and the view tree (state) survives. For
 		// unmapped files (e.g. comments only) this is a plain no-op.
 		if !first && alive && g.instrumented && g.instOverlay != nil {
-			if updates, changed, ok := g.valueOnlyChanges(); ok {
+			if updates, changed, ok, snap := g.valueOnlyChanges(); ok {
 				if !changed {
-					g.rememberSources()
+					g.rememberApplied(snap)
 					fmt.Printf("%s  仅注释或空白变化，无需编译\n", g.tag)
 					continue
 				}
-				// Snapshot what the table describes BEFORE telling the host:
-				// a save that lands while the request is in flight must stay
-				// a change for the next round, not be swallowed by a
-				// rememberSources taken after the response.
-				srcNow := g.sourcesSnapshot()
+				// Record the exact bytes the comparison consumed, not a fresh
+				// read taken after the request: a save landing in between must
+				// stay a change for the next round.
 				if d, n, err := applyValues(cfg, updates); err == nil {
-					g.rememberApplied(srcNow)
+					g.rememberApplied(snap)
 					fmt.Printf("%s  设计值已热更新（%d 处）%v，未重编译\n", g.tag, n, d.Round(time.Millisecond))
 					continue
 				} else if os.Getenv("MYGO_PREVIEW_VERBOSE") != "" {
 					fmt.Printf("%s  值热更新失败，改走重编译：%v\n", g.tag, err)
 				}
-			}
-		}
-
-		// A changed string literal of the same length is written straight into
-		// the running image: no compile, no restart, state intact.
-		if !first && alive {
-			if oldText, newText, ok := g.textOnlyChange(); ok {
-				srcNow := g.sourcesSnapshot()
-				if n, d, err := patchText(cfg, oldText, newText); err == nil {
-					g.rememberApplied(srcNow)
-					fmt.Printf("%s  文字已就地替换「%s」→「%s」%v（%d 处，未重编译）\n", g.tag, oldText, newText, d.Round(time.Millisecond), n)
-					continue
-				} else if os.Getenv("MYGO_PREVIEW_VERBOSE") != "" {
-					fmt.Printf("%s  就地替换失败，改走重编译：%v\n", g.tag, err)
-				}
-			} else if os.Getenv("MYGO_PREVIEW_VERBOSE") != "" {
-				fmt.Printf("%s  非同长文字改动，改走重编译：%s\n", g.tag, g.textOnlyChangeWhy())
 			}
 		}
 
@@ -738,9 +738,14 @@ func (g *gen) supervise(cfg *config) error {
 		var pre *prebuildEntry
 		if usePrebuild {
 			if pre = g.lookupPrebuild(); pre != nil {
-				g.instOverlay, g.manifest, g.instrumented = pre.overlay, pre.manifest, pre.instrumented
-				_ = g.writeOverlay(g.instOverlay)
-				verbosef("values: prebuild cache hit, skipping compile")
+				if err := g.adoptPrebuild(pre); err != nil {
+					verbosef("values: prebuild adoption failed, rebuilding: %v", err)
+					g.finishPrebuild(pre)
+					pre = nil
+				} else {
+					_ = g.writeOverlay(g.instOverlay)
+					verbosef("values: prebuild cache hit, skipping compile")
+				}
 			}
 		}
 		if pre == nil {
@@ -813,9 +818,9 @@ func (g *gen) supervise(cfg *config) error {
 		g.preEpoch++
 		g.srcMu.Unlock()
 		if pre != nil {
-			// The cache entry has been moved into place: forget it so the
-			// same stamp is never installed twice.
-			g.dropPrebuild(pre.stamp)
+			// Overlays were adopted and the binary is installed now; the
+			// immutable cache directory is no longer needed.
+			g.finishPrebuild(pre)
 		}
 		// A session file left by a previous run would be mistaken for this one.
 		os.Remove(g.session)
@@ -960,7 +965,12 @@ func settle(root string, interval time.Duration) {
 // firstChange names the first file that differs between two snapshots.
 func firstChange(before, after []stamp) string {
 	if len(after) == 0 {
-		return "" // e.g. every watched file vanished: nothing to name
+		if len(before) == 0 {
+			return ""
+		}
+		// Every watched file vanishing (a directory rename, branch switch) is
+		// a change, not "no change". Callers use "" exclusively for equality.
+		return "(all watched Go files removed)"
 	}
 	if len(after) != len(before) {
 		return filepath.Base(after[len(after)-1].path)
@@ -1068,17 +1078,29 @@ func (g *gen) startControl() string {
 	// speculative build is scheduled onto a temporary clone; nothing is
 	// compiled into or written under the user's source tree.
 	mux.HandleFunc("/buffer", func(rw http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+		if r.Method != http.MethodPost {
+			http.Error(rw, "POST only", http.StatusMethodNotAllowed)
+			return
+		}
+		if ct := strings.ToLower(r.Header.Get("Content-Type")); !strings.HasPrefix(ct, "application/json") {
+			http.Error(rw, "Content-Type: application/json required", http.StatusUnsupportedMediaType)
+			return
+		}
+		r.Body = http.MaxBytesReader(rw, r.Body, 4<<20)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(rw, err.Error(), 413)
+			return
+		}
+		file, text, clear, err := parseBufferRequest(body)
 		if err != nil {
 			http.Error(rw, err.Error(), 400)
 			return
 		}
-		file, text, err := parseBufferRequest(body)
-		if err != nil {
+		if err := g.offerBuffer(file, text, clear); err != nil {
 			http.Error(rw, err.Error(), 400)
 			return
 		}
-		g.offerBuffer(file, text)
 		rw.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(rw, `{"ok":true}`)
 	})
@@ -1211,7 +1233,7 @@ func applyValues(cfg *config, updates []valueUpdate) (time.Duration, int, error)
 	if cfg.getURL() == "" {
 		return 0, 0, fmt.Errorf("no running host")
 	}
-	epoch := time.Now().UnixNano()
+	epoch := nextValueEpoch()
 	body, _ := json.Marshal(map[string]any{
 		"epoch":  epoch,
 		"values": updates,
@@ -1224,6 +1246,7 @@ func applyValues(cfg *config, updates []valueUpdate) (time.Duration, int, error)
 	var out struct {
 		OK       bool    `json:"ok"`
 		Stale    bool    `json:"stale"`
+		Epoch    int64   `json:"epoch"`
 		Count    int     `json:"count"`
 		ReloadMS float64 `json:"reloadMs"`
 		Reason   string  `json:"reason"`
@@ -1234,7 +1257,33 @@ func applyValues(cfg *config, updates []valueUpdate) (time.Duration, int, error)
 	if !out.OK {
 		return 0, 0, fmt.Errorf("%s", out.Reason)
 	}
+	if out.Stale && out.Epoch == epoch && out.Epoch != 0 {
+		// Retry of a request whose response was lost: the host already applied
+		// this exact epoch, so this is an idempotent success.
+		return 0, len(updates), nil
+	}
+	if out.Stale || (out.Epoch != 0 && out.Epoch != epoch) {
+		return 0, 0, fmt.Errorf("host rejected stale value epoch (wanted %d, has %d)", epoch, out.Epoch)
+	}
 	return time.Duration(out.ReloadMS * float64(time.Millisecond)), out.Count, nil
+}
+
+var valueEpoch atomic.Int64
+
+// nextValueEpoch is strictly increasing even if the wall clock goes backwards
+// or the timer resolution is coarse: accepting an equal-epoch stale response
+// as idempotent success is only safe if no later request can reuse that epoch.
+func nextValueEpoch() int64 {
+	for {
+		old := valueEpoch.Load()
+		n := time.Now().UnixNano()
+		if n <= old {
+			n = old + 1
+		}
+		if valueEpoch.CompareAndSwap(old, n) {
+			return n
+		}
+	}
 }
 
 // reloadHost asks the running host to rebuild the view tree in place.
@@ -1333,6 +1382,7 @@ func (g *gen) watchInterrupts() {
 	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-ch
+		g.stopPrebuild()
 		g.stopChild()
 		fmt.Println("\n  preview stopped")
 		os.Exit(0)

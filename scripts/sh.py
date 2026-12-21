@@ -15,10 +15,11 @@ ROOT = Path(__file__).resolve().parent.parent
 if len(sys.argv) < 2:
     sys.exit("usage: python scripts/sh.py <script.sh> [args...]")
 
-bash = shutil.which("bash")
-if not bash:
-    # No bash on PATH: try Git for Windows' install locations, including the
-    # registry-detected per-user install root and a portable Git checkout.
+bash = None
+if os.name == "nt":
+    # Prefer Git for Windows: the `bash` found first on PATH can be the WSL
+    # shim (%LOCALAPPDATA%\Microsoft\WindowsApps\bash.exe), which cannot open
+    # a Windows path like E:\repo\script.sh. Git's bash understands it.
     candidates = []
     for var in ("ProgramW6432", "ProgramFiles(x86)", "ProgramFiles"):
         base = os.environ.get(var)
@@ -35,9 +36,18 @@ if not bash:
             candidates.append(g.parent.parent / "bin" / "bash.exe")
             break
     found = next((b for b in candidates if b.exists()), None)
-    if not found:
-        sys.exit("bash not found on PATH or in a default Git for Windows location (install Git for Windows)")
-    bash = str(found)
+    if found:
+        bash = str(found)
+    else:
+        on_path = shutil.which("bash")
+        if on_path and "windowsapps" not in on_path.lower() and "system32" not in on_path.lower():
+            bash = on_path
+    if not bash:
+        sys.exit("bash not found in Git for Windows or a usable PATH location (install Git for Windows)")
+else:
+    bash = shutil.which("bash")
+    if not bash:
+        sys.exit("bash not found on PATH")
 env = dict(os.environ, LANG="C.UTF-8", LC_ALL="C.UTF-8")
 script = (ROOT / sys.argv[1]).resolve()
 sys.exit(subprocess.run([str(bash), str(script), *sys.argv[2:]], cwd=ROOT, env=env).returncode)

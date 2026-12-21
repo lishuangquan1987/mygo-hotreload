@@ -47,10 +47,16 @@ func uiComp(name string) string {
 		return "col"
 	case "Box":
 		return "box"
-	case "Text":
+	case "Text", "Textf":
 		return "text"
 	case "TextInput":
 		return "input"
+	case "Checkbox":
+		return "checkbox"
+	case "Switch":
+		return "switch"
+	case "Slider":
+		return "slider"
 	case "Button":
 		return "button"
 	case "Image":
@@ -113,6 +119,8 @@ hr.ant-divider{border-top:1px solid var(--border)}
 border-radius:10px;font-size:12px;line-height:16px;min-width:16px;text-align:center}
 .ant-switch{width:40px;height:22px;border-radius:11px;background:#d9d9d9;position:relative;display:inline-block}
 .ant-switch::after{content:"";position:absolute;top:2px;left:2px;width:18px;height:18px;background:#fff;border-radius:50%}
+.ant-switch:has(input:checked){background:var(--primary)}.ant-switch:has(input:checked)::after{left:20px}
+.ant-slider{display:inline-block;width:100%}.ant-slider input{width:100%}
 .ant-checkbox{width:16px;height:16px;border:1px solid var(--border);border-radius:3px;display:inline-block;vertical-align:middle;margin-right:6px}
 .ant-avatar{width:32px;height:32px;border-radius:50%;background:#e6f4ff;color:var(--primary);
 display:inline-flex;align-items:center;justify-content:center;font-weight:600}
@@ -188,11 +196,13 @@ var S={};cells.forEach(function(c){S[c.n]=c.v;});
 function compile(src,body){try{return new Function('S',body);}catch(e){return null;}}
 function compileExpr(src){return compile(src,'return ('+src+');');}
 function compileStmts(src){return compile(src,src);}
+function compileEvent(src){try{return new Function('S','__event',src);}catch(e){return null;}}
 function call(f){try{return f(S);}catch(e){return undefined;}}
+function callEvent(f,value){try{return f(S,value);}catch(e){return undefined;}}
 // Live nodes are found once; expressions are compiled lazily and cached on
 // the element so re-renders do not re-parse.
 var conds=[],texts=[],counts=[],binds=[];
-function attr(el,k){var v=el.getAttribute(k);if(!v)return null;var f=el['_'+k];if(!f){f=(k==='data-click'||k==='data-bind-input')?compileStmts(v):compileExpr(v);el['_'+k]=f;}return f;}
+function attr(el,k){var v=el.getAttribute(k);if(!v)return null;var f=el['_'+k];if(!f){f=(k==='data-click'||k==='data-bind-input')?compileStmts(v):(k==='data-change'?compileEvent(v):compileExpr(v));el['_'+k]=f;}return f;}
 function collect(){
 	conds=[];texts=[];counts=[];binds=[];
 	var all=body.querySelectorAll('[data-cond],[data-text],[data-count],[data-bind]');
@@ -203,26 +213,37 @@ function collect(){
 		if(el.hasAttribute('data-bind'))binds.push(el);}
 }
 function render(){
-	// guards: show the branch that is true, hide the other(s)
-	conds.forEach(function(el){var f=attr(el,'data-cond');var ok=!!call(f);
-		var kids=el.children;for(var i=0;i<kids.length;i++){var k=kids[i];if(!k.hasAttribute('data-case'))continue;
-			var lbl=k.getAttribute('data-case');var show=(ok&&lbl==='then')||(!ok&&lbl==='else');
-			k.style.display=show?'':'none';}
-		el.classList.toggle('is-true',ok);el.classList.toggle('is-false',!ok);
-	});
-	texts.forEach(function(el){var f=attr(el,'data-text');var v=call(f);
-		if(v!==null&&v!==undefined)el.textContent=String(v);});
-	counts.forEach(function(el){
-		var f=attr(el,'data-count');var n=Math.max(0,Math.floor(call(f)||0));
-		if(n>50)n=50;
-		var tmpl=el.querySelector('.loop-body');if(!tmpl)return;
-		if(!el._tmpl)el._tmpl=tmpl.innerHTML;
-		var out='';for(var i=0;i<n;i++)out+=el._tmpl;tmpl.innerHTML=out;});
-	binds.forEach(function(el){var f=attr(el,'data-bind');var v=call(f);
-		// Do not overwrite the field the user is typing in: its value IS the
-		// state until focus moves on. (A test that dispatches 'input' without
-		// focusing relies on the same rule.)
-		if(lastEdited!==el&&document.activeElement!==el&&el.value!==String(v))el.value=v===null||v===undefined?'':String(v);});
+	for(var pass=0;pass<4;pass++){
+		collect();
+		// guards: show the branch that is true, hide the other(s)
+		conds.forEach(function(el){var f=attr(el,'data-cond');var ok=!!call(f);
+			var kids=el.children;for(var i=0;i<kids.length;i++){var k=kids[i];if(!k.hasAttribute('data-case'))continue;
+				var lbl=k.getAttribute('data-case');var show=(ok&&lbl==='then')||(!ok&&lbl==='else');
+				k.style.display=show?'':'none';}
+			el.classList.toggle('is-true',ok);el.classList.toggle('is-false',!ok);
+		});
+		texts.forEach(function(el){var f=attr(el,'data-text');var v=call(f);
+			if(v!==null&&v!==undefined)el.textContent=String(v);});
+		var changed=false;
+		counts.forEach(function(el){
+			var f=attr(el,'data-count');var n=Math.max(0,Math.floor(call(f)||0));
+			if(n>50)n=50;
+			var tmpl=el.querySelector('.loop-body');if(!tmpl)return;
+			if(!el._tmpl)el._tmpl=tmpl.innerHTML;
+			if(el._count===n)return;
+			var out='';for(var i=0;i<n;i++)out+=el._tmpl;
+			el._count=n;
+			if(tmpl.innerHTML!==out){tmpl.innerHTML=out;changed=true;}});
+		binds.forEach(function(el){var f=attr(el,'data-bind');var v=call(f);
+			// Do not overwrite the field the user is typing in: its value IS the
+			// state until focus moves on. (A test that dispatches 'input' without
+			// focusing relies on the same rule.)
+			if(el.type==='checkbox'||el.type==='radio'){el.checked=!!v;return;}
+			if(lastEdited!==el&&document.activeElement!==el&&el.value!==String(v))el.value=v===null||v===undefined?'':String(v);});
+		// A replaced loop body contains fresh nodes: collect them and evaluate
+		// their text/guards/bind values on the next pass.
+		if(!changed)break;
+	}
 	paint();
 }
 var lastEdited=null;
@@ -234,17 +255,41 @@ body.addEventListener('click',function(ev){
 	var el=ev.target.closest('[data-click]');if(!el)return;
 	var f=attr(el,'data-click');if(!f)return;
 	ev.preventDefault();
+	lastEdited=null;
 	call(f);
 	render();
 });
-// two-way text inputs: typing writes the cell
-body.addEventListener('input',function(ev){
-	var el=ev.target.closest('[data-bind]');if(!el)return;
+// two-way inputs and change handlers: typing writes the cell, OnChange gets
+// the field's new value as its callback argument.
+function inputChanged(ev){
+	var tv=ev.target.value;
+	if(ev.target.type==='checkbox'||ev.target.type==='radio')tv=ev.target.checked;
+	else if(ev.target.type==='number'||ev.target.type==='range')tv=Number(tv);
+	var el=ev.target.closest('[data-bind]');
+	if(el){
 	// data-bind holds an expression naming the cell; write through S
 	var expr=el.getAttribute('data-bind');var m=/^S\.(\w+)$/.exec(expr);if(!m)return;
 	lastEdited=el;
-	S[m[1]]=el.value;render();
+	if(typeof S[m[1]]==='boolean')S[m[1]]=!!tv;
+	else if(typeof S[m[1]]==='number'&&!isNaN(Number(tv)))S[m[1]]=Number(tv);
+	else S[m[1]]=el.value;
+	}
+	// OnChange callbacks run after the bound state moved, as in mygo.
+	var ce=ev.target.closest('[data-change]');
+	if(ce){var cf=attr(ce,'data-change');if(cf)callEvent(cf,tv);}
+	render();
+}
+body.addEventListener('input',function(ev){
+	var t=ev.target;
+	if(t.type==='checkbox'||t.type==='radio'||t.tagName==='SELECT')return;
+	inputChanged(ev);
 });
+body.addEventListener('change',function(ev){
+	var t=ev.target;
+	if(!(t.type==='checkbox'||t.type==='radio'||t.tagName==='SELECT'))return;
+	inputChanged(ev);
+});
+body.addEventListener('focusout',function(ev){if(ev.target===lastEdited)lastEdited=null;});
 collect();render();
 window.__frame={state:S,rerender:render};
 })();`
@@ -401,11 +446,18 @@ func renderNode(n *Node) string {
 	case "tag":
 		return fmt.Sprintf(`<span class="ant-tag %s%s" style="%s">%s</span>`, cls, dyn, htmlEsc(style), htmlEsc(n.Text))
 	case "checkbox":
-		return fmt.Sprintf(`<label class="%s%s" style="%s"><span class="ant-checkbox"></span>%s</label>`, cls, dyn, htmlEsc(style), htmlEsc(n.Text))
+		return fmt.Sprintf(`<label class="%s%s" style="%s"><input type="checkbox"%s><span class="ant-checkbox"></span>%s</label>`, cls, dyn, htmlEsc(style), live, htmlEsc(n.Text))
 	case "switch":
-		return fmt.Sprintf(`<span class="ant-switch%s" style="%s"></span>`, dyn, htmlEsc(style))
+		return fmt.Sprintf(`<label class="ant-switch%s" style="%s"><input type="checkbox" style="position:absolute;inset:0;width:100%%;height:100%%;margin:0;opacity:0;cursor:pointer"%s>%s</label>`, dyn, htmlEsc(style), live, htmlEsc(n.Text))
 	case "slider":
-		return fmt.Sprintf(`<span class="ant-switch%s" style="%s;transform:rotate(-90deg)"></span>`, dyn, htmlEsc(style))
+		lo, hi := n.Attr["data-min"], n.Attr["data-max"]
+		if lo == "" {
+			lo = "0"
+		}
+		if hi == "" {
+			hi = "100"
+		}
+		return fmt.Sprintf(`<span class="ant-slider%s" style="%s"><input type="range" min="%s" max="%s"%s></span>`, dyn, htmlEsc(style), htmlEsc(lo), htmlEsc(hi), live)
 	case "progress":
 		v := n.Attr["data-value"]
 		pctv := 0.0
@@ -452,9 +504,6 @@ func renderNode(n *Node) string {
 		// goes on the inner span only: the runtime's textContent write
 		// would otherwise wipe the label and the children.
 		text := htmlEsc(n.Text)
-		if n.TextJS != "" {
-			text = htmlEsc("«" + n.Text + "»")
-		}
 		return fmt.Sprintf(`<div class="gcomp%s" style="%s"%s><span class="glabel">%s</span><span%s>%s</span>%s</div>`,
 			dyn, htmlEsc(style), liveAttrsExcept(n, "TextJS"), label, liveAttrsOnly(n, "TextJS"), text, inner)
 	case "collapse", "steps", "tabs", "timeline":
@@ -528,6 +577,9 @@ func liveAttrs(n *Node) string {
 	if n.OnClick != "" {
 		fmt.Fprintf(&b, ` data-click="%s"`, htmlEsc(n.OnClick))
 	}
+	if n.OnChange != "" {
+		fmt.Fprintf(&b, ` data-change="%s"`, htmlEsc(n.OnChange))
+	}
 	if n.Count != "" {
 		fmt.Fprintf(&b, ` data-count="%s"`, htmlEsc(n.Count))
 	}
@@ -554,13 +606,13 @@ func liveAttrsExcept(n *Node, skip string) string {
 }
 
 func liveAttrsOnly(n *Node, want string) string {
-	saved := &Node{Cond: n.Cond, TextJS: n.TextJS, OnClick: n.OnClick, Count: n.Count, Bind: n.Bind}
-	n.Cond, n.TextJS, n.OnClick, n.Count, n.Bind = "", "", "", "", ""
+	saved := &Node{Cond: n.Cond, TextJS: n.TextJS, OnClick: n.OnClick, OnChange: n.OnChange, Count: n.Count, Bind: n.Bind}
+	n.Cond, n.TextJS, n.OnClick, n.OnChange, n.Count, n.Bind = "", "", "", "", "", ""
 	if want == "TextJS" {
 		n.TextJS = saved.TextJS
 	}
 	out := liveAttrs(n)
-	n.Cond, n.TextJS, n.OnClick, n.Count, n.Bind = saved.Cond, saved.TextJS, saved.OnClick, saved.Count, saved.Bind
+	n.Cond, n.TextJS, n.OnClick, n.OnChange, n.Count, n.Bind = saved.Cond, saved.TextJS, saved.OnClick, saved.OnChange, saved.Count, saved.Bind
 	return out
 }
 

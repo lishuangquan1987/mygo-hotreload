@@ -163,12 +163,23 @@ function sessionPathFor(folderUri) {
   return path.join(folderUri.fsPath, '.mygopreview', 'session.json');
 }
 
+function isLoopbackPreviewUrl(raw) {
+  try {
+    const u = new URL(raw);
+    return (u.protocol === 'http:' || u.protocol === 'https:') &&
+      ['127.0.0.1', '[::1]', 'localhost'].includes(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
 function readSessionUrl(uri) {
   const f = projectOf(uri);
   if (!f) return undefined;
   try {
     const s = JSON.parse(fs.readFileSync(sessionPathFor(f), 'utf8'));
-    return s.url ? s.url.replace(/\/$/, '') : undefined;
+    if (!s.url || !isLoopbackPreviewUrl(s.url)) return undefined;
+    return s.url.replace(/\/$/, '');
   } catch {
     return undefined;
   }
@@ -238,7 +249,7 @@ async function sessionAlive(folderUri, timeoutMs = 1500) {
   } catch {
     return false; // no session file (or unreadable): nothing to yield to
   }
-  if (!url) return false;
+  if (!url || !isLoopbackPreviewUrl(url)) return false;
   try {
     await fetch(url.replace(/\/$/, '') + '/api/stats', { signal: AbortSignal.timeout(timeoutMs) });
     return true;
@@ -720,7 +731,14 @@ function startFollow() {
   vscode.workspace.onDidSaveTextDocument((doc) => {
     if (doc.languageId !== 'go') return;
     cancelPrebuildOffer(doc.uri);
+    clearPrebuildBuffer(doc.uri);
     scheduleFollow(600); // after the tool settles (patch or recompile)
+  });
+  vscode.workspace.onDidCloseTextDocument((doc) => {
+    if (doc.languageId === 'go') {
+      cancelPrebuildOffer(doc.uri);
+      clearPrebuildBuffer(doc.uri);
+    }
   });
   vscode.workspace.onDidChangeTextDocument((e) => {
     if (e.document.languageId !== 'go' || !e.contentChanges.length) return;
@@ -748,6 +766,9 @@ const prebuildOffers = new Map();
 function schedulePrebuildOffer(doc) {
   if (!proc || proc.killed) return;
   if (doc.uri.scheme !== 'file') return;
+  // The tool only prebuilds sources of the project it previews.
+  const owner = projectOf(doc.uri);
+  if (!owner || !procRoot || owner.uri.toString() !== procRoot.uri.toString()) return;
   const key = doc.uri.toString();
   const prev = prebuildOffers.get(key);
   if (prev) clearTimeout(prev);
@@ -765,6 +786,17 @@ function schedulePrebuildOffer(doc) {
       if (!r.ok) log(`prebuild offer rejected: HTTP ${r.status}`);
     }).catch(() => { /* host restarting: the next edit offers again */ });
   }, 500));
+}
+function clearPrebuildBuffer(uri) {
+  if (!proc || proc.killed) return;
+  const url = readSessionUrl(uri);
+  if (!url) return;
+  fetch(url + '/api/buffer', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ file: uri.fsPath, clear: true }),
+    signal: AbortSignal.timeout(3000),
+  }).catch(() => { /* host restarting: the tool already restarted with no buffers */ });
 }
 function cancelPrebuildOffer(uri) {
   const key = uri.toString();

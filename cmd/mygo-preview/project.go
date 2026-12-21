@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha1"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -111,6 +112,20 @@ type crossView struct {
 // app type, which the entry cannot construct for other packages. The self
 // package is skipped (allViews already covered it).
 func collectCrossViews(root, modPath, selfDir string) []crossView {
+	return collectCrossViewsOverlay(root, modPath, selfDir, nil)
+}
+
+// collectCrossViewsOverlay is collectCrossViews with unsaved buffer text
+// overlaid on the files it inspects (used by speculative prebuilds: a buffered
+// new exported view must enter the entry's registry, not just its compiled
+// package).
+func collectCrossViewsOverlay(root, modPath, selfDir string, override map[string][]byte) []crossView {
+	read := func(path string) ([]byte, error) {
+		if b, ok := override[filepath.Clean(path)]; ok {
+			return b, nil
+		}
+		return os.ReadFile(path)
+	}
 	var out []crossView
 	seenPkg := map[string]bool{}
 	filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
@@ -127,10 +142,10 @@ func collectCrossViews(root, modPath, selfDir string) []crossView {
 				return filepath.SkipDir
 			}
 		}
-		if filepath.Clean(path) == filepath.Clean(selfDir) || !importsMygoUI(path) {
+		if filepath.Clean(path) == filepath.Clean(selfDir) || !importsMygoUIOverlay(path, override) {
 			return nil
 		}
-		files, err := packageFiles(path)
+		files, err := packageFilesOverlay(path, override)
 		if err != nil || len(files) == 0 {
 			return nil
 		}
@@ -138,7 +153,11 @@ func collectCrossViews(root, modPath, selfDir string) []crossView {
 		var pkgName string
 		var funcs []string
 		for _, f := range files {
-			af, ferr := parser.ParseFile(fset, f, nil, parser.SkipObjectResolution)
+			src, rerr := read(f)
+			if rerr != nil {
+				continue
+			}
+			af, ferr := parser.ParseFile(fset, f, src, parser.SkipObjectResolution)
 			if ferr != nil {
 				continue
 			}
@@ -175,7 +194,14 @@ func collectCrossViews(root, modPath, selfDir string) []crossView {
 		}
 		alias := pathIdent(path)
 		if seenPkg[alias] {
-			return nil // two packages with the same directory stem: skip the twin
+			// Sanitising can collide (foo-bar and foo_bar both become
+			// foo_bar). Keep both packages with a stable hash suffix instead
+			// of silently dropping one package's views.
+			sum := sha1.Sum([]byte(filepath.ToSlash(path)))
+			alias = fmt.Sprintf("%s_%x", alias, sum[:3])
+			for seenPkg[alias] {
+				alias += "_"
+			}
 		}
 		seenPkg[alias] = true
 		for _, fn := range funcs {
@@ -217,7 +243,7 @@ func pathIdent(dir string) string {
 		}
 	}
 	name := b.String()
-	if name == "" || name == "_" {
+	if name == "" || name == "_" || token.Lookup(name).IsKeyword() {
 		name = "pkg"
 	}
 	return name
@@ -515,6 +541,10 @@ func findCtor(files []parsedFile, recv string) string {
 // packageFiles lists the package's buildable .go files: no tests, and none
 // excluded by an obvious //go:build tag (wasm/ignore).
 func packageFiles(dir string) ([]string, error) {
+	return packageFilesOverlay(dir, nil)
+}
+
+func packageFilesOverlay(dir string, override map[string][]byte) ([]string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
@@ -525,7 +555,7 @@ func packageFiles(dir string) ([]string, error) {
 			continue
 		}
 		full := filepath.Join(dir, e.Name())
-		if skippedByTag(full) {
+		if skippedByTagOverlay(full, override) {
 			continue
 		}
 		out = append(out, full)
@@ -536,7 +566,16 @@ func packageFiles(dir string) ([]string, error) {
 // skippedByTag drops files whose build constraints clearly exclude this host
 // (js/wasm builds, ignore).
 func skippedByTag(path string) bool {
-	b, err := os.ReadFile(path)
+	return skippedByTagOverlay(path, nil)
+}
+
+func skippedByTagOverlay(path string, override map[string][]byte) bool {
+	b, err := func() ([]byte, error) {
+		if b, ok := override[filepath.Clean(path)]; ok {
+			return b, nil
+		}
+		return os.ReadFile(path)
+	}()
 	if err != nil {
 		return true
 	}
@@ -626,12 +665,22 @@ func findProject(root, modPath, pkg string) (*project, error) {
 
 // importsMygoUI reports whether the package imports mygo's ui package.
 func importsMygoUI(dir string) bool {
-	files, err := packageFiles(dir)
+	return importsMygoUIOverlay(dir, nil)
+}
+
+func importsMygoUIOverlay(dir string, override map[string][]byte) bool {
+	files, err := packageFilesOverlay(dir, override)
 	if err != nil {
 		return false
 	}
 	for _, f := range files {
-		b, err := os.ReadFile(f)
+		var b []byte
+		var err error
+		if ob, ok := override[filepath.Clean(f)]; ok {
+			b = ob
+		} else {
+			b, err = os.ReadFile(f)
+		}
 		if err != nil {
 			continue
 		}

@@ -11,10 +11,13 @@
 package frame
 
 import (
+	"encoding/json"
 	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/token"
 	"go/types"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -71,6 +74,9 @@ type analyzer struct {
 	// (a.page = ui.NewSignal(0) → key "a.page", init "0"): the state a
 	// view reads before any view code runs.
 	signals map[string]string
+	// fieldSignals keys a constructor-wired field by its declared owner type,
+	// so ordinary fields with the same name are not mistaken for signals.
+	fieldSignals map[string]string
 }
 
 // Run analyzes the project and writes the site to opts.Out.
@@ -150,11 +156,12 @@ func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
 //   - package-level `var clicks = ui.NewSignal(0)` → key "clicks"
 func (a *analyzer) discoverSignals() {
 	a.signals = map[string]string{}
+	a.fieldSignals = map[string]string{}
 	record := func(key string, call *ast.CallExpr) {
 		init := "null"
 		if len(call.Args) == 1 {
-			if lit, ok := call.Args[0].(*ast.BasicLit); ok {
-				init = signalInit(lit)
+			if v, ok := a.staticInit(call.Args[0]); ok {
+				init = v
 			}
 		}
 		a.signals[key] = init
@@ -185,6 +192,9 @@ func (a *analyzer) discoverSignals() {
 						return true
 					}
 					record(recv.Name+"."+sel.Sel.Name, call)
+					if p.TypesInfo != nil && p.TypesInfo.TypeOf(sel.X) != nil {
+						a.fieldSignals[fieldSignalKey(p.TypesInfo.TypeOf(sel.X), sel.Sel.Name)] = a.signals[recv.Name+"."+sel.Sel.Name]
+					}
 					return true
 				})
 				// … and (b) every composite literal anywhere in the decl
@@ -218,6 +228,9 @@ func (a *analyzer) discoverSignals() {
 						}
 						record(recv+"."+key.Name, call)
 						record(key.Name, call)
+						if p.TypesInfo != nil && p.TypesInfo.TypeOf(lit) != nil {
+							a.fieldSignals[fieldSignalKey(p.TypesInfo.TypeOf(lit), key.Name)] = a.signals[recv+"."+key.Name]
+						}
 					}
 					return true
 				})
@@ -246,6 +259,20 @@ func (a *analyzer) discoverSignals() {
 	}
 }
 
+func fieldSignalKey(t types.Type, field string) string {
+	if ptr, ok := t.(*types.Pointer); ok {
+		t = ptr.Elem()
+	}
+	if named, ok := t.(*types.Named); ok && named.Obj() != nil {
+		path := ""
+		if named.Obj().Pkg() != nil {
+			path = named.Obj().Pkg().Path()
+		}
+		return path + "." + named.Obj().Name() + "." + field
+	}
+	return types.TypeString(t, nil) + "." + field
+}
+
 // isUISignalNew reports whether the call is ui.NewSignal(...) / ui.Signal(...)
 // (either generation's spelling).
 func isUISignalNew(call *ast.CallExpr) bool {
@@ -257,29 +284,105 @@ func isUISignalNew(call *ast.CallExpr) bool {
 	return pkg != nil && pkg.Name == "ui"
 }
 
-// signalInit normalizes a literal initializer into a JSON-safe value for the
-// page's data-state: string literals are unquoted and re-encoded with %q,
-// numerics pass through as-is. Raw source text (backtick raw strings, rune
-// literals like '0') is NOT valid JSON and would make the page's
-// JSON.parse throw, killing every live expression on the page.
-func signalInit(lit *ast.BasicLit) string {
-	switch lit.Kind {
-	case token.STRING:
-		s, err := strconv.Unquote(lit.Value)
-		if err != nil {
-			return "null"
-		}
-		return strconv.Quote(s)
-	case token.CHAR:
-		s, err := strconv.Unquote(lit.Value)
-		if err != nil || len(s) == 0 {
-			return "null"
-		}
-		return strconv.Quote(s)
-	case token.INT, token.FLOAT:
-		return lit.Value
+// staticInit evaluates a compile-time constant initializer and returns a JSON
+// value. The page embeds these bytes inside a JSON array in data-state: raw
+// Go syntax (1 + 2, 1_000, 'x') is not JSON and makes JSON.parse disable every
+// live interaction on the page.
+func (a *analyzer) staticInit(expr ast.Expr) (string, bool) {
+	if a == nil || expr == nil {
+		return "", false
 	}
-	return "null"
+	for _, p := range a.pkgs {
+		if p == nil || p.TypesInfo == nil {
+			continue
+		}
+		tv, ok := p.TypesInfo.Types[expr]
+		if !ok || tv.Value == nil {
+			continue
+		}
+		return constantJSON(tv.Value)
+	}
+	// Tests (and syntax-only passes) have no TypesInfo; fold simple constant
+	// expressions anyway so a literal initializer remains usable.
+	if v, ok := syntaxConst(expr); ok {
+		return constantJSON(v)
+	}
+	return "", false
+}
+
+func syntaxConst(e ast.Expr) (v constant.Value, ok bool) {
+	defer func() {
+		if recover() != nil {
+			v, ok = nil, false
+		}
+	}()
+	return syntaxConstInner(e)
+}
+
+func syntaxConstInner(e ast.Expr) (constant.Value, bool) {
+	switch x := e.(type) {
+	case *ast.ParenExpr:
+		return syntaxConstInner(x.X)
+	case *ast.BasicLit:
+		v := constant.MakeFromLiteral(x.Value, x.Kind, 0)
+		return v, v.Kind() != constant.Unknown
+	case *ast.Ident:
+		switch x.Name {
+		case "true":
+			return constant.MakeBool(true), true
+		case "false":
+			return constant.MakeBool(false), true
+		}
+	case *ast.UnaryExpr:
+		v, ok := syntaxConstInner(x.X)
+		if !ok {
+			return nil, false
+		}
+		switch x.Op {
+		case token.SUB, token.ADD:
+			return constant.UnaryOp(x.Op, v, 0), true
+		case token.NOT:
+			return constant.UnaryOp(x.Op, v, 0), true
+		}
+	case *ast.BinaryExpr:
+		a, aok := syntaxConstInner(x.X)
+		b, bok := syntaxConstInner(x.Y)
+		if !aok || !bok {
+			return nil, false
+		}
+		switch x.Op {
+		case token.ADD, token.SUB, token.MUL, token.QUO, token.REM,
+			token.EQL, token.NEQ, token.LSS, token.LEQ, token.GTR, token.GEQ,
+			token.LAND, token.LOR:
+			return constant.BinaryOp(a, x.Op, b), true
+		}
+	}
+	return nil, false
+}
+
+func constantJSON(v constant.Value) (string, bool) {
+	switch v.Kind() {
+	case constant.Bool:
+		return strconv.FormatBool(constant.BoolVal(v)), true
+	case constant.String:
+		b, err := json.Marshal(constant.StringVal(v))
+		return string(b), err == nil
+	case constant.Int:
+		if i, ok := constant.Int64Val(v); ok {
+			return strconv.FormatInt(i, 10), true
+		}
+		if u, ok := constant.Uint64Val(v); ok {
+			return strconv.FormatUint(u, 10), true
+		}
+	case constant.Float:
+		f, ok := constant.Float64Val(v)
+		if !ok || math.IsInf(f, 0) || math.IsNaN(f) {
+			return "", false
+		}
+		b, err := json.Marshal(f)
+		return string(b), err == nil
+	}
+	return "", false
 }
 func sameDir(a, b string) bool {
 	ra, err1 := filepath.EvalSymlinks(a)
@@ -308,6 +411,22 @@ func findUIPath(pkgs []*packages.Package) string {
 //
 // Test files are skipped.
 func (a *analyzer) collect() {
+	type candidate struct {
+		pkg     *packages.Package
+		decl    *ast.FuncDecl
+		fn      *types.Func
+		name    string
+		recv    string
+		export  bool
+		context bool
+	}
+	type fnNode struct {
+		pkg  *packages.Package
+		decl *ast.FuncDecl
+		fn   *types.Func
+	}
+	var cands []*candidate
+	var allFns []*fnNode
 	for _, p := range a.pkgs {
 		for _, f := range p.Syntax {
 			for _, d := range f.Decls {
@@ -319,10 +438,18 @@ func (a *analyzer) collect() {
 				if !ok {
 					continue
 				}
+				// Helpers with parameters are not page candidates, but a view can
+				// build its whole UI by calling one; keep them in the reachability
+				// graph below.
+				allFns = append(allFns, &fnNode{pkg: p, decl: fn, fn: tf})
+				if fn.Name.Name == "main" || fn.Name.Name == "init" {
+					continue // process lifecycle, not a renderable view
+				}
 				sig := tf.Signature()
 				if sig.Results().Len() != 0 {
 					continue
 				}
+				ctxOnly := false
 				// v0: the one parameter is *ui.Context.
 				if sig.Params().Len() == 1 {
 					pt, ok := sig.Params().At(0).Type().(*types.Pointer)
@@ -336,6 +463,7 @@ func (a *analyzer) collect() {
 					if named.Obj().Pkg().Path() != a.uiPath {
 						continue
 					}
+					ctxOnly = true
 				} else if sig.Params().Len() != 0 {
 					// v1 views take nothing; anything else is not a view.
 					continue
@@ -345,14 +473,130 @@ func (a *analyzer) collect() {
 				if recv != "" {
 					name = p.PkgPath + "." + recv + "." + fn.Name.Name
 				}
-				a.views = append(a.views, &viewFunc{
-					pkg: p, decl: fn, name: name, recv: recv, export: fn.Name.IsExported(),
+				cands = append(cands, &candidate{
+					pkg: p, decl: fn, fn: tf, name: name, recv: recv,
+					export: fn.Name.IsExported(), context: ctxOnly,
 				})
 			}
 		}
 	}
+	// v0 signatures are unambiguous. A v1 function has the same signature as
+	// dozens of exported lifecycle helpers (func initialize()), so require
+	// that it (transitively) builds a visual ui.Element: a pure non-view
+	// function must not become a renderable page or a side-effecting -check
+	// target.
+	good := map[string]bool{}
+	callsGood := func(fd *ast.FuncDecl, p *packages.Package) bool {
+		found := false
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			if found {
+				return false
+			}
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			obj := calledFrameFunc(p, call.Fun)
+			if obj != nil && good[obj.FullName()] {
+				found = true
+				return false
+			}
+			return true
+		})
+		return found
+	}
+	hasUI := func(fd *ast.FuncDecl, p *packages.Package) bool {
+		found := false
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			if found {
+				return false
+			}
+			if call, ok := n.(*ast.CallExpr); ok {
+				if tv, foundTV := p.TypesInfo.Types[call]; foundTV && frameUIElementType(tv.Type, a.uiPath) {
+					found = true
+					return false
+				}
+			}
+			return true
+		})
+		return found
+	}
+	for _, c := range cands {
+		if c.context {
+			good[c.fn.FullName()] = true
+		}
+	}
+	for _, f := range allFns {
+		if hasUI(f.decl, f.pkg) {
+			good[f.fn.FullName()] = true
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, f := range allFns {
+			if good[f.fn.FullName()] {
+				continue
+			}
+			if callsGood(f.decl, f.pkg) {
+				good[f.fn.FullName()] = true
+				changed = true
+			}
+		}
+	}
+	for _, c := range cands {
+		if !good[c.fn.FullName()] {
+			continue
+		}
+		a.views = append(a.views, &viewFunc{
+			pkg: c.pkg, decl: c.decl, name: c.name, recv: c.recv, export: c.export,
+		})
+	}
 	sort.Slice(a.views, func(i, j int) bool { return a.views[i].name < a.views[j].name })
 	a.st.Views = len(a.views)
+}
+
+func calledFrameFunc(p *packages.Package, fun ast.Expr) *types.Func {
+	for {
+		switch x := fun.(type) {
+		case *ast.ParenExpr:
+			fun = x.X
+			continue
+		case *ast.IndexExpr:
+			fun = x.X
+			continue
+		case *ast.IndexListExpr:
+			fun = x.X
+			continue
+		}
+		break
+	}
+	if p.TypesInfo == nil {
+		return nil
+	}
+	var obj types.Object
+	switch x := fun.(type) {
+	case *ast.Ident:
+		obj = p.TypesInfo.Uses[x]
+	case *ast.SelectorExpr:
+		if sel, ok := p.TypesInfo.Selections[x]; ok && sel != nil {
+			obj = sel.Obj()
+		} else {
+			obj = p.TypesInfo.Uses[x.Sel]
+		}
+	}
+	fn, _ := obj.(*types.Func)
+	return fn
+}
+
+func frameUIElementType(t types.Type, uiPath string) bool {
+	if ptr, ok := t.(*types.Pointer); ok {
+		t = ptr.Elem()
+	}
+	named, ok := t.(*types.Named)
+	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
+		return false
+	}
+	return named.Obj().Pkg().Path() == uiPath && strings.Contains(named.Obj().Name(), "Element")
 }
 
 func recvName(fd *ast.FuncDecl) string {

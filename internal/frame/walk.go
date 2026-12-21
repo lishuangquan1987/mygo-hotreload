@@ -43,7 +43,7 @@ type Node struct {
 	//   OnClick JS statements run when the control is activated
 	//   Bind    name of the cell a text input writes into (two-way)
 	//   Cell    the ui.Local cell a text node reads (*x)
-	Cond, TextJS, Count, OnClick, Bind, Cell string
+	Cond, TextJS, Count, OnClick, OnChange, Bind, Cell string
 }
 
 type scope struct {
@@ -56,14 +56,35 @@ type scope struct {
 	// ("c" in the gallery): a bare identifier of that name at a component
 	// call's head is the context argument, not a label.
 	ctxVar string
+	// jsLocals maps event-handler parameters (e.g. the v in OnChange(func(v string)))
+	// to JS names available inside that generated handler only.
+	jsLocals map[string]string
+	// cellScope distinguishes local state declarations of separate helper
+	// invocations. cellAlias maps a Go variable name in this scope to the
+	// unique compState key declared at its source position.
+	cellScope string
+	cellAlias map[string]string
 }
 
 func (s *scope) child() *scope {
-	return &scope{parent: s, vars: map[string]*Node{}, a: s.a, pkg: s.pkg, state: s.state, ctxVar: s.ctxVar}
+	alias := map[string]string{}
+	for k, v := range s.cellAlias {
+		alias[k] = v
+	}
+	return &scope{parent: s, vars: map[string]*Node{}, a: s.a, pkg: s.pkg, state: s.state, ctxVar: s.ctxVar, jsLocals: s.jsLocals, cellScope: s.cellScope, cellAlias: alias}
 }
 
 func (s *scope) varScope() *scope {
-	return &scope{parent: s, vars: map[string]*Node{}, a: s.a, pkg: s.pkg, state: s.state, ctxVar: s.ctxVar}
+	return s.child()
+}
+
+func (s *scope) jsLocal(name string) (string, bool) {
+	for cur := s; cur != nil; cur = cur.parent {
+		if v, ok := cur.jsLocals[name]; ok {
+			return v, true
+		}
+	}
+	return "", false
 }
 
 func (s *scope) get(name string) (*Node, bool) {
@@ -79,10 +100,16 @@ type walker struct {
 	a        *analyzer
 	fset     *token.FileSet
 	visiting map[string]bool
+	scopeSeq int
 	// srcCache holds the bytes of source files exprText has already read:
 	// conditions and loop headers are rendered per expression, and re-reading
 	// the file from disk each time dominated walk time on large views.
 	srcCache map[string][]byte
+}
+
+func (w *walker) nextCellScope() string {
+	w.scopeSeq++
+	return fmt.Sprintf("q%d_", w.scopeSeq)
 }
 
 func (a *analyzer) newWalker() *walker {
@@ -92,7 +119,8 @@ func (a *analyzer) newWalker() *walker {
 // walkFunc renders one view function's body into nodes.
 func (w *walker) walkFunc(v *viewFunc) *Node {
 	root := &Node{Kind: "page", Comp: "page", Tag: v.name}
-	sc := &scope{vars: map[string]*Node{}, a: w.a, pkg: v.pkg, ctxVar: paramNames(v.decl), state: newCompState()}
+	sc := &scope{vars: map[string]*Node{}, a: w.a, pkg: v.pkg, ctxVar: paramNames(v.decl), state: newCompState(),
+		cellAlias: map[string]string{}}
 	w.stmts(v.decl.Body.List, root, sc)
 	root.Live = sc.state
 	return root
@@ -279,7 +307,10 @@ func (w *walker) walkBlock(b *ast.BlockStmt, parent *Node, sc *scope) {
 	if b == nil {
 		return
 	}
-	w.stmts(b.List, parent, sc)
+	// A Go block introduces a lexical scope: locals declared inside (signals,
+	// builders, loop variables) must not overwrite the enclosing one's cell
+	// aliases after the branch ends.
+	w.stmts(b.List, parent, sc.child())
 }
 
 type methodCall struct {
@@ -290,6 +321,11 @@ type methodCall struct {
 // chain decomposes a call chain and emits its node. Builder variables mutate
 // their node in place (already emitted), everything else emits now.
 func (w *walker) chain(call *ast.CallExpr, sc *scope) (*Node, []*Node) {
+	if _, ok := call.Fun.(*ast.Ident); ok {
+		// Plain local function call (header()): there is no package-qualified
+		// factory to resolve, but resolveFunc knows the local declaration.
+		return w.localOrPh(call, sc)
+	}
 	var methods []methodCall
 	cur := call
 	for {
@@ -423,7 +459,9 @@ func (w *walker) localOrPh(call *ast.CallExpr, sc *scope) (*Node, []*Node) {
 	w.visiting[key] = true
 	defer delete(w.visiting, key)
 	root := &Node{Kind: "page", Comp: "page", Tag: key}
-	w.walkDeclBody(vf, root)
+	// Share the enclosing view's state: signals declared inside a helper are
+	// evaluated by the page runtime, which only knows the root's cells.
+	w.walkDeclBody(vf, root, sc.state)
 	return root, nil
 }
 
@@ -522,8 +560,12 @@ func (w *walker) fileBytes(name string) []byte {
 	return b
 }
 
-func (w *walker) walkDeclBody(v *viewFunc, parent *Node) {
-	sc := &scope{vars: map[string]*Node{}, a: w.a, pkg: v.pkg, ctxVar: paramNames(v.decl), state: newCompState()}
+func (w *walker) walkDeclBody(v *viewFunc, parent *Node, state *compState) {
+	if state == nil {
+		state = newCompState()
+	}
+	sc := &scope{vars: map[string]*Node{}, a: w.a, pkg: v.pkg, ctxVar: paramNames(v.decl), state: state,
+		cellScope: w.nextCellScope(), cellAlias: map[string]string{}}
 	w.stmts(v.decl.Body.List, parent, sc)
 }
 
@@ -553,6 +595,15 @@ func (w *walker) emitShow(call *ast.CallExpr, parent *Node, sc *scope) {
 		}
 	}
 	n.Children = append(n.Children, then)
+	if len(call.Args) >= 3 {
+		otherwise := &Node{Kind: "case", Label: "else"}
+		for _, arg := range call.Args[2:] {
+			if fn, ok := arg.(*ast.FuncLit); ok {
+				w.walkBlock(fn.Body, otherwise, sc)
+			}
+		}
+		n.Children = append(n.Children, otherwise)
+	}
 	parent.Children = append(parent.Children, n)
 	w.a.st.Cond++
 }
@@ -586,7 +637,7 @@ func (w *walker) applyMethods(n *Node, methods []methodCall, sc *scope) {
 			// The builder-method form of a handler (.OnClick(func() { … })).
 			// Same treatment as the trailing ant.OnClick(…) option: compile
 			// the body so clicking the control moves the same state.
-			w.compileHandlers(n, m.args, sc)
+			w.compileHandlers(n, m.sel, m.args, sc)
 			continue
 		}
 		w.a.st.StyleCalls++
@@ -606,14 +657,31 @@ func (w *walker) applyMethods(n *Node, methods []methodCall, sc *scope) {
 // (walk.go) and the trailing-option form (comp.go). Statements the compiler
 // does not understand are left out, marked data-partial; a handler with
 // nothing compilable stays honest as a «onClick» argument.
-func (w *walker) compileHandlers(n *Node, args []ast.Expr, sc *scope) {
+func (w *walker) compileHandlers(n *Node, kind string, args []ast.Expr, sc *scope) {
 	for _, h := range args {
 		fn, ok := h.(*ast.FuncLit)
 		if !ok {
 			continue
 		}
-		if js, ok, partial := w.stmtsJSPartial(fn.Body.List, sc); ok {
-			if n.OnClick == "" {
+		hsc := sc
+		if fn.Type.Params != nil && len(fn.Type.Params.List) > 0 && len(fn.Type.Params.List[0].Names) > 0 {
+			hsc = sc.child()
+			hsc.jsLocals = map[string]string{}
+			for k, v := range sc.jsLocals {
+				hsc.jsLocals[k] = v
+			}
+			if name := fn.Type.Params.List[0].Names[0].Name; name != "" && name != "_" {
+				hsc.jsLocals[name] = "__event"
+			}
+		}
+		if js, ok, partial := w.stmtsJSPartial(fn.Body.List, hsc); ok {
+			if kind == "OnChange" {
+				if n.OnChange == "" {
+					n.OnChange = js
+				} else {
+					n.OnChange = n.OnChange + ";" + js
+				}
+			} else if n.OnClick == "" {
 				n.OnClick = js
 			} else {
 				n.OnClick = n.OnClick + ";" + js
@@ -626,7 +694,11 @@ func (w *walker) compileHandlers(n *Node, args []ast.Expr, sc *scope) {
 			}
 		} else {
 			n.Dyn = true
-			n.Args = strings.TrimSpace(n.Args + " «onClick»")
+			if kind == "OnChange" {
+				n.Args = strings.TrimSpace(n.Args + " «onChange»")
+			} else {
+				n.Args = strings.TrimSpace(n.Args + " «onClick»")
+			}
 		}
 	}
 }

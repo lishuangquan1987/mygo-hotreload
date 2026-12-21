@@ -81,16 +81,17 @@ ws.onmessage = (ev) => {
     m.error ? rej(new Error(m.error.message)) : res(m.result);
   }
 };
+const failPending = (err) => {
+  for (const { rej } of pending.values()) rej(err);
+  pending.clear();
+};
+ws.onclose = () => failPending(new Error('CDP socket closed'));
+ws.onerror = () => failPending(new Error('CDP socket error'));
 const send = (method, params = {}) => {
   const id = ++seq;
   ws.send(JSON.stringify({ id, method, params }));
   return new Promise((res, rej) => pending.set(id, { res, rej }));
 };
-async function evaluate(expr) {
-  const r = await send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true });
-  if (r.exceptionDetails) throw new Error(r.exceptionDetails.text + ' ' + JSON.stringify(r.exceptionDetails.exception));
-  return r.result.value;
-}
 
 // CDP has no built-in deadline: a wedged browser (rare, but a hung GPU init
 // or a crashed renderer can do it) must fail loudly instead of hanging the
@@ -105,6 +106,11 @@ async function sendWithTimeout(method, params, timeoutMs = 15000) {
   } finally {
     clearTimeout(timer);
   }
+}
+async function evaluate(expr) {
+  const r = await sendWithTimeout('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true });
+  if (r.exceptionDetails) throw new Error(r.exceptionDetails.text + ' ' + JSON.stringify(r.exceptionDetails.exception));
+  return r.result.value;
 }
 async function open(file) {
   if (!file) throw new Error('open(): no page file resolved');
@@ -132,8 +138,8 @@ async function click(selector) {
 let fails = 0;
 const ok = (cond, label, detail = '') => { console.log(`   ${cond ? label : 'FAIL: ' + label}${detail ? '  ' + detail : ''}`); if (!cond) fails++; };
 
-await send('Page.enable');
-await send('Runtime.enable');
+await sendWithTimeout('Page.enable');
+await sendWithTimeout('Runtime.enable');
 
 // ---- 1. guard + click handler: samples/button.Basic ---------------------
 {

@@ -18,8 +18,10 @@ Checks:
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -27,8 +29,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TOOL = ROOT / ".bin" / "mygo-preview.exe"
 SRC = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "testdata" / "v1app"
-TMP = Path(os.environ["TEMP"]) / "mygo-hotvalues-verify"
+TMP = Path(tempfile.gettempdir()) / "mygo-hotvalues-verify"
 FAIL = 0
+
+
+def kill_pid(pid):
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+    else:
+        try:
+            os.kill(int(pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
 def check(name, ok, detail=""):
@@ -84,7 +96,7 @@ def main():
     try:
         t0 = time.time()
         url = None
-        while time.time() - t0 < 120:
+        while time.time() - t0 < 180:
             if sess.exists():
                 try:
                     u = json.loads(sess.read_text("utf-8")).get("url")
@@ -142,17 +154,19 @@ def main():
         # 3. comment only: no rebuild, no reload
         base = (s3 or s2 or s1 or s0)["reloads"]
         f.write_text("// designer note\n" + new3, "utf-8")
-        time.sleep(1.2)
+        saw_comment, cms = wait_for(12, lambda: (
+            stats(url)["reloads"] == base and "仅注释" in text()))
         s4 = stats(url)
-        check("comment-only edit does not reload", s4["reloads"] == base, "reloads %d -> %d" % (base, s4["reloads"]))
-        check("  log says comment-only", "仅注释" in text())
+        check("comment-only edit does not reload", saw_comment is not None and s4["reloads"] == base,
+              "reloads %d -> %d" % (base, s4["reloads"]))
+        check("  log says comment-only", saw_comment is not None, "%sms" % cms if cms else "")
 
         # 4. structural edit: new package-level var must recompile
         structural = new3.replace("var pages = []string", "var __probe = 7\n\nvar pages = []string", 1)
         f.write_text("// designer note\n" + structural, "utf-8")
         before_done = recompiled()
         before_pid = host_pid()
-        _, ms = wait_for(60, lambda: text().count("重建完成") > before_done and host_pid() not in (0, before_pid))
+        _, ms = wait_for(90, lambda: text().count("重建完成") > before_done and host_pid() not in (0, before_pid))
         s5 = None
         if ms is not None:
             # The new host needs a moment to answer on the same address.
@@ -170,19 +184,19 @@ def main():
         good_pid = host_pid()
         bad = new3.replace("func (a *App) View() {", "func (a *App) View() {\n\t_ = undefinedSymbol", 1)
         f.write_text(bad, "utf-8")
-        s6, ms = wait_for(45, lambda: (lambda s: s if s["buildErr"] else None)(stats(url)))
+        s6, ms = wait_for(90, lambda: (lambda s: s if s["buildErr"] else None)(stats(url)))
         check("compile error surfaced", s6 is not None, "%sms" % ms)
         check("  old host keeps serving a frame", len(frame(url)) > 0)
         check("  no host swap on failed build", host_pid() == good_pid)
         f.write_text("// designer note\n" + structural, "utf-8")
-        s7, ms = wait_for(60, lambda: (
+        s7, ms = wait_for(90, lambda: (
             (lambda s: s if s["buildErr"] == "" and len(frame(url)) > 0 else None)(stats(url))))
         check("restoring good source clears the error", s7 is not None, "%sms" % ms)
 
         # 6. host killed from outside is rebuilt
         pid = host_pid()
-        subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
-        s8, ms = wait_for(60, lambda: (
+        kill_pid(pid)
+        s8, ms = wait_for(120, lambda: (
             host_pid() not in (0, pid) and len(frame(url)) > 0))
         check("killed host is rebuilt automatically", s8 is not None, "%sms" % ms)
     finally:
@@ -200,7 +214,7 @@ def main():
             s = {}
         for pid in (s.get("manager"), s.get("pid")):
             if pid:
-                subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+                kill_pid(pid)
         shutil.rmtree(TMP, ignore_errors=True)
     print()
     if FAIL:

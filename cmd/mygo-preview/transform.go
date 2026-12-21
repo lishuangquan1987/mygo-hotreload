@@ -2,13 +2,19 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/printer"
 	"go/token"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 // mainInfo is what the transform learned from the app's main().
@@ -98,7 +104,7 @@ func transformMain(src []byte, filename string) ([]byte, mainInfo, error) {
 		}
 	}
 
-	pruneImports(f)
+	pruneImports(f, filename)
 
 	var buf bytes.Buffer
 	cfg := printer.Config{Mode: printer.UseSpaces | printer.TabIndent, Tabwidth: 8}
@@ -293,8 +299,76 @@ func floatLit(e ast.Expr) (float32, bool) {
 	return float32(f), err == nil
 }
 
-// pruneImports removes imports no longer referenced after the rewrite.
-func pruneImports(f *ast.File) {
+// pruneImports removes imports no longer referenced after the rewrite. The
+// package clause of an import can differ from its path in any way (package
+// sample at .../samples, package antmobile at .../ant-mobile): when the path
+// heuristic says the import is orphaned, ask go list for the real package
+// clause before dropping it. This lookup is cached and only runs for those
+// suspicious imports, so normal saves pay nothing.
+var importNameCache sync.Map // absolute dir + "\x00" + import path -> package name
+
+func cachedImportName(dir, path string) (string, bool) {
+	if v, ok := importNameCache.Load(dir + "\x00" + path); ok {
+		name := v.(string)
+		return name, name != ""
+	}
+	return "", false
+}
+
+// actualImportNames resolves the package clause for every unaliased import in
+// one go list invocation. It returns only confirmed names: on failure/timeout
+// a missing entry must mean "unknown", never "unused" (the caller keeps the
+// import rather than risk deleting a differently named package).
+func actualImportNames(dir string, paths []string) map[string]string {
+	names := map[string]string{}
+	if dir == "" {
+		return names
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	var missing []string
+	seen := map[string]bool{}
+	for _, p := range paths {
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		if name, ok := cachedImportName(dir, p); ok {
+			names[p] = name
+		} else {
+			missing = append(missing, p)
+		}
+	}
+	if len(missing) == 0 {
+		return names
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	args := append([]string{"list", "-mod=readonly", "-e", "-json"}, missing...)
+	cmd := exec.CommandContext(ctx, "go", args...)
+	// Run in the source file's own directory: Go walks up to the nearest
+	// go.mod/go.work itself, so subdirectory main packages work too.
+	cmd.Dir = dir
+	if out, _ := cmd.Output(); len(out) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(out))
+		for {
+			var p struct{ ImportPath, Name string }
+			if derr := dec.Decode(&p); derr != nil {
+				break
+			}
+			if p.ImportPath != "" && p.Name != "" {
+				names[p.ImportPath] = p.Name
+				importNameCache.Store(dir+"\x00"+p.ImportPath, p.Name)
+			}
+		}
+	}
+	// Deliberately do not cache an unresolved path: a missing package may be
+	// created or downloaded on the next save, and must be retried then.
+	return names
+}
+
+func pruneImports(f *ast.File, filename string) {
 	used := map[string]bool{}
 	for _, d := range f.Decls {
 		if gd, ok := d.(*ast.GenDecl); ok && gd.Tok == token.IMPORT {
@@ -308,7 +382,28 @@ func pruneImports(f *ast.File) {
 		})
 	}
 
-	keep := func(spec *ast.ImportSpec) bool {
+	// Resolve all unaliased imports once, with their real package clauses.
+	// The path heuristic is only a last resort when resolution is unavailable.
+	var paths []string
+	for _, d := range f.Decls {
+		gd, ok := d.(*ast.GenDecl)
+		if !ok || gd.Tok != token.IMPORT {
+			continue
+		}
+		for _, s := range gd.Specs {
+			spec, ok := s.(*ast.ImportSpec)
+			if !ok || spec.Name != nil {
+				continue
+			}
+			p, err := strconv.Unquote(spec.Path.Value)
+			if err != nil {
+				continue
+			}
+			paths = append(paths, p)
+		}
+	}
+	names := actualImportNames(filepath.Dir(filename), paths)
+	keepSpec := func(spec *ast.ImportSpec) bool {
 		if spec.Name != nil {
 			if spec.Name.Name == "_" || spec.Name.Name == "." {
 				return true
@@ -319,7 +414,14 @@ func pruneImports(f *ast.File) {
 		if err != nil {
 			return true
 		}
-		return used[importIdent(p)]
+		if name, ok := names[p]; ok {
+			return used[name]
+		}
+		// Resolution unavailable (offline/timeout, or a synthetic import in a
+		// unit test): never delete the import on a guess. Keeping it is safe
+		// when its real name is needed; if it really is unused the compiler
+		// reports the expected unused-import error.
+		return true
 	}
 
 	first := (*ast.GenDecl)(nil)
@@ -332,7 +434,7 @@ func pruneImports(f *ast.File) {
 		}
 		var specs []ast.Spec
 		for _, s := range gd.Specs {
-			if spec, ok := s.(*ast.ImportSpec); ok && keep(spec) {
+			if spec, ok := s.(*ast.ImportSpec); ok && keepSpec(spec) {
 				specs = append(specs, spec)
 			}
 		}
@@ -351,29 +453,45 @@ func pruneImports(f *ast.File) {
 }
 
 // importIdent guesses the identifier an unaliased import binds: the last
-// path segment, minus a major-version or repo suffix — gopkg.in/yaml.v2
-// binds as yaml, gopkg.in/yaml.v3 also as yaml (their package clauses both
-// say `package yaml`). Checking usage against the raw segment would treat
-// "yaml." as an orphan and prune an import the generated main still needs.
-// Ambiguous cases keep the import: pruning a needed import breaks the build,
-// while keeping an unused one only costs a gofmt.
+// path segment, minus a major-version or repo suffix — gopkg.in/yaml.v2,
+// github.com/foo/bar/v2 and github.com/go-jwt/jwt.v3 bind as yaml, bar and
+// jwt respectively. Checking usage against the raw segment would treat those
+// usages as orphans and prune imports the generated main still needs. Package
+// names can still differ arbitrarily from the import path; callers should
+// verify the generated build, which is the source of truth.
 func importIdent(path string) string {
-	seg := path
-	if i := strings.LastIndexByte(seg, '/'); i >= 0 {
-		seg = seg[i+1:]
+	segs := strings.Split(path, "/")
+	if len(segs) == 0 {
+		return ""
+	}
+	seg := segs[len(segs)-1]
+	if isVersionTail(seg) && strings.HasPrefix(seg, "v") && len(segs) > 1 {
+		// .../foo/v2: the major suffix is not part of the package name.
+		seg = segs[len(segs)-2]
 	}
 	if i := strings.LastIndexByte(seg, '.'); i > 0 {
-		// a dotted tail is either a version (yaml.v2) or a repo name
-		// (go-jwt.v3); the part before it is the package name unless it is
-		// itself the package clause (net/url keeps url, text/template keeps
-		// template). Heuristic: drop only a version-like tail (\d+$ or v\d+),
-		// keep everything else so "my.pkg" still matches "pkg".
 		tail, head := seg[i+1:], seg[:i]
 		if isVersionTail(tail) {
 			seg = head
+		} else {
+			// Identifiers cannot contain dots; module hosts commonly use a
+			// dotted host/repo suffix while the package clause is the tail.
+			seg = tail
+		}
+	}
+	// Non-identifier punctuation (notably '-') is also absent from package
+	// clauses: go-bar / go-jwt conventionally bind as bar / jwt.
+	for i := len(seg) - 1; i >= 0; i-- {
+		if !isIdentPart(seg[i]) {
+			seg = seg[i+1:]
+			break
 		}
 	}
 	return seg
+}
+
+func isIdentPart(c byte) bool {
+	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
 }
 
 // isVersionTail reports whether s looks like a version suffix: v2, v11, or a
