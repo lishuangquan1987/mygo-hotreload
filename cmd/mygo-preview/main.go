@@ -57,6 +57,7 @@ type config struct {
 	width    float32
 	height   float32
 	title    string
+	titleSet bool // -title explicitly supplied: never overwrite from main.go
 	sizeSet  bool
 	shots    string
 	pages    string
@@ -132,6 +133,7 @@ func main() {
 	flag.IntVar(&atLine, "line", 0, "the line for -at")
 	flag.Parse()
 	cfg.noValues = !noValuesFlag
+	cfg.titleSet = cfg.title != ""
 
 	// `mygo-preview -at FILE -line N`: the editor's cursor sits inside some
 	// view function; resolve which one and switch the running preview to it.
@@ -391,6 +393,16 @@ type viewEntry struct {
 	Line   int    `json:"line"` // the `func` declaration line: an editor can jump straight to it
 	Kind   string `json:"kind"` // "func" | "method"
 	IsMain bool   `json:"isMain"`
+	Recv   string `json:"recv,omitempty"` // receiver type for method views
+	// Key is the Options.Views key the host actually registers for this view
+	// when the directory passed to -list is previewed. Empty when the view
+	// is not switchable through /api/view (non-root receiver, collision, or
+	// no previewable app package).
+	Key string `json:"key,omitempty"`
+}
+
+func listViewKey(pkgDir, kind, recv, name string) string {
+	return pkgDir + "\x00" + kind + "\x00" + recv + "\x00" + name
 }
 
 // runListViews prints every view the tool can preview in the given projects.
@@ -409,6 +421,38 @@ func runListViews(dirs []string) {
 		root, modPath, err := moduleOf(abs)
 		if err != nil {
 			continue
+		}
+		// The host registry is relative to the selected app package. Reproduce
+		// its exact keys (root funcs/methods plus cross-package aliases and
+		// collisions) instead of making editors re-implement the naming.
+		keyFor := map[string]string{}
+		if p, perr := findProject(root, modPath, ""); perr == nil {
+			rootRecv := ""
+			if p.view.Kind == "method" {
+				rootRecv = p.view.Recv
+			}
+			seen := map[string]bool{}
+			for _, v := range p.allViews(p.refreshParsed(nil)) {
+				var key string
+				switch {
+				case v.Kind == "func":
+					key = v.Name
+				case v.Recv == rootRecv:
+					key = v.Recv + "." + v.Name
+				}
+				if key == "" || seen[key] {
+					continue
+				}
+				seen[key] = true
+				keyFor[listViewKey(p.pkgDir, v.Kind, v.Recv, v.Name)] = key
+			}
+			for _, cv := range collectCrossViews(root, p.path, p.pkgDir) {
+				if seen[cv.Name] {
+					continue
+				}
+				seen[cv.Name] = true
+				keyFor[listViewKey(cv.Dir, "func", "", cv.Func)] = cv.Name
+			}
 		}
 		filepath.WalkDir(root, func(path string, dent fs.DirEntry, err error) error {
 			if err != nil || !dent.IsDir() {
@@ -453,35 +497,28 @@ func runListViews(dirs []string) {
 			for i, af := range parsed {
 				for _, decl := range af.Decls {
 					fn, ok := decl.(*ast.FuncDecl)
-					if !ok || fn.Name == nil || !fn.Name.IsExported() || fn.Body == nil {
+					if !ok {
 						continue
 					}
-					usesCtx, arity := viewParams(fn.Type.Params)
-					if arity > 1 {
+					v, ok := viewInfoFor(af, fn)
+					if !ok {
 						continue
 					}
-					kind := ""
-					if fn.Recv != nil && len(fn.Recv.List) > 0 {
-						if usesCtx || fn.Name.Name == "View" {
-							kind = "method"
-						}
-					} else if usesCtx {
-						kind = "func"
-					} else if arity == 0 && buildsUI(fn) &&
-						(fn.Type.Results == nil || len(fn.Type.Results.List) == 0) {
-						kind = "func"
+					pkgPath := modPath
+					if rel, rerr := filepath.Rel(root, path); rerr == nil && rel != "." {
+						pkgPath += "/" + filepath.ToSlash(rel)
 					}
-					if kind == "" {
-						continue
-					}
-					out = append(out, viewEntry{
-						Name:   modPath + "/" + filepath.ToSlash(relTo(root, path)) + "." + fn.Name.Name,
+					entry := viewEntry{
+						Name:   pkgPath + "." + fn.Name.Name,
 						Pkg:    path,
 						File:   files[findFileIndex(files, fset, af)],
 						Line:   fset.Position(fn.Pos()).Line,
-						Kind:   kind,
+						Kind:   v.Kind,
 						IsMain: isMain,
-					})
+						Recv:   v.Recv,
+					}
+					entry.Key = keyFor[listViewKey(path, v.Kind, v.Recv, fn.Name.Name)]
+					out = append(out, entry)
 					_ = i
 				}
 			}

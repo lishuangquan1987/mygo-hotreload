@@ -257,8 +257,14 @@ func (g *gen) prebuildOnce(buf map[string]string) {
 		}
 	}
 	buildCross := snapCross
+	buildViews := snapViews
 	entryNeedsRegen := mainBuffered
 	if g.proj != nil {
+		freshViews := g.proj.allViews(g.proj.refreshParsed(override))
+		if !sameViewInfos(freshViews, snapViews) {
+			buildViews = freshViews
+			entryNeedsRegen = true
+		}
 		otherPkgBuffered := false
 		for f := range textByPath {
 			if !g.samePath(filepath.Dir(f), g.proj.pkgDir) {
@@ -351,7 +357,7 @@ func (g *gen) prebuildOnce(buf map[string]string) {
 		}
 		entryGen := &gen{
 			root: g.root, dir: entryDir, hostPkg: g.hostPkg, proj: g.proj,
-			views: snapViews, crossViews: buildCross,
+			views: buildViews, crossViews: buildCross,
 			state: g.state, navFile: g.navFile,
 		}
 		entryBytes := entryGen.appEntry(entryCfg, g.proj)
@@ -396,7 +402,7 @@ func (g *gen) prebuildOnce(buf map[string]string) {
 		tag:             g.tag,
 		state:           g.state,
 		navFile:         g.navFile,
-		views:           snapViews,
+		views:           buildViews,
 		crossViews:      buildCross,
 		baseOverlay:     base,
 		transformedMain: transformedMain,
@@ -477,6 +483,18 @@ func copyTree(src, dst string) error {
 }
 
 func sameCrossViews(a, b []crossView) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func sameViewInfos(a, b []viewInfo) bool {
 	if len(a) != len(b) {
 		return false
 	}

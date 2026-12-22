@@ -76,6 +76,10 @@ func styleCSS(method string, args []ast.Expr, sc *scope, w *walker) (map[string]
 		if v, ok := enumArg(args, 0, sc, w); ok {
 			m["align-items"] = flexValue(v)
 		}
+	case "Align":
+		if v, ok := enumArg(args, 0, sc, w); ok {
+			m["align-items"] = flexValue(v)
+		}
 	case "AlignSelf":
 		if v, ok := enumArg(args, 0, sc, w); ok {
 			m["align-self"] = flexValue(v)
@@ -104,6 +108,18 @@ func styleCSS(method string, args []ast.Expr, sc *scope, w *walker) (map[string]
 		m["flex-direction"] = "column"
 	case "Row":
 		m["flex-direction"] = "row"
+	case "Direction":
+		if v, ok := enumArg(args, 0, sc, w); ok {
+			m["flex-direction"] = flexValue(v)
+		}
+	case "Position":
+		if v, ok := enumArg(args, 0, sc, w); ok {
+			m["position"] = strings.ToLower(v)
+		}
+	case "NoShrink":
+		if v, ok := arg(0); ok && has && v != "false" {
+			m["flex-shrink"] = "0"
+		}
 	case "FillWidth":
 		m["width"] = "100%"
 	case "FillHeight":
@@ -585,6 +601,18 @@ func enumName(n string) (string, bool) {
 		return "space-between", true
 	case "SpaceAround":
 		return "space-around", true
+	case "SpaceEvenly":
+		return "space-evenly", true
+	case "Vertical":
+		return "column", true
+	case "Horizontal":
+		return "row", true
+	case "Relative":
+		return "relative", true
+	case "Absolute":
+		return "absolute", true
+	case "Sticky":
+		return "sticky", true
 	}
 	return "", false
 }

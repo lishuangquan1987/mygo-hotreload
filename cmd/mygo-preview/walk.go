@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,7 +28,8 @@ func walkPages(cfg *config) error {
 	var missing []string
 	prev := ""
 	for i, page := range pages {
-		resp, err := httpClient.Get(base + "/api/click?text=" + url.QueryEscape(page))
+		body, _ := json.Marshal(map[string]string{"text": page})
+		resp, err := httpClient.Post(base+"/api/click", "application/json", strings.NewReader(string(body)))
 		if err != nil {
 			return err
 		}

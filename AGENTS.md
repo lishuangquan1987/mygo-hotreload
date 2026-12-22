@@ -42,6 +42,7 @@ python scripts/sh.py scripts/verify-interact.sh   # 交互：一次点击一次�
 node scripts/verify-frame.mjs                     # 线框页在真浏览器里响应点击/输入
 node scripts/verify-browser.mjs --fresh           # 预览页真浏览器（无头 Edge + CDP）
 python scripts/verify-nav.py                      # 导航记忆：重建后回到原视图
+python scripts/verify-hotvalues-gallery.py        # Gallery 重建后的字面量热更新（缓存包 / 重新检查的包）
 python scripts/bench_reload.py ../mygo-antdesign both   # 改动→可见延迟基准
 
 # 真实项目验收
@@ -81,6 +82,12 @@ python scripts/bench_reload.py ../mygo-antdesign both   # 改动→可见延迟�
 - 全局安装目录用**版本化文件名**：旧版本预览还在跑时文件锁会让覆盖失败，版本名并存。
 - package.json 别用 PowerShell 的 Set-Content -Encoding UTF8 写（BOM 会让 vsce 拒绝）；用 `python .tmp/fix_pkg.py` 改版本。
 - Zed 没有 VSCode 的 webview 能力（扩展 API 无自定义面板）——Zed 侧用 tasks + 全局 keymap（`.zed/tasks.json` + `%APPDATA%/Zed/keymap.json`），命令行 `-at` 共享。
+
+**一轮的时间都在哪（别再每轮跑 `go list`）**
+
+`重建完成` 这一行按阶段报时间（等待/快照/热值判定/准备/插桩/编译/换进程/宿主启动；`MYGO_PREVIEW_VERBOSE=1` 带子项）。Gallery 上 `go build` 之外的 6.5 s 压到约 1.7 s，靠的是缓存而不是更快的编译：`go list -deps -export`、`go list -m`、类型检查、站点收集、视图发现的解析树全部按内容缓存（`listing.go`、`checkcache.go`、`project.go` 的 `fileFacts`）；每轮只读一次源码树。加新的每轮工作前先看这行日志。
+
+缓存的类型检查必须和这一轮共享同一批 `*types.Package`：go/types 比较的是类型**身份**不是名字，两轮各自导入同一个外部包会让同一个类型被判为"不兼容"，整个包被静默跳过插桩。
 
 **构建偶发失败（exit status 5）**
 

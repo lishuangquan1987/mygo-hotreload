@@ -3,6 +3,7 @@ package frame
 // render.go: Node model → HTML site.
 
 import (
+	"encoding/json"
 	"fmt"
 	"html"
 	"os"
@@ -121,7 +122,10 @@ border-radius:10px;font-size:12px;line-height:16px;min-width:16px;text-align:cen
 .ant-switch::after{content:"";position:absolute;top:2px;left:2px;width:18px;height:18px;background:#fff;border-radius:50%}
 .ant-switch:has(input:checked){background:var(--primary)}.ant-switch:has(input:checked)::after{left:20px}
 .ant-slider{display:inline-block;width:100%}.ant-slider input{width:100%}
-.ant-checkbox{width:16px;height:16px;border:1px solid var(--border);border-radius:3px;display:inline-block;vertical-align:middle;margin-right:6px}
+.ant-checkbox{width:16px;height:16px;border:1px solid var(--border);border-radius:3px;display:inline-block;vertical-align:middle;margin-right:6px;position:relative}
+.ant-checkbox-native{position:absolute;opacity:0;width:0;height:0;margin:0;pointer-events:none}
+label:has(.ant-checkbox-native:checked) .ant-checkbox{background:var(--primary);border-color:var(--primary)}
+label:has(.ant-checkbox-native:checked) .ant-checkbox::after{content:"✓";color:#fff;position:absolute;inset:-2px 0 0 2px;font-size:12px;line-height:16px}
 .ant-avatar{width:32px;height:32px;border-radius:50%;background:#e6f4ff;color:var(--primary);
 display:inline-flex;align-items:center;justify-content:center;font-weight:600}
 .ant-statistic .v{font-size:20px;font-weight:600}
@@ -398,16 +402,25 @@ func stateJSON(root *Node) string {
 	if root.Live == nil {
 		return "[]"
 	}
-	var b strings.Builder
-	b.WriteByte('[')
-	for i, c := range root.Live.cells {
-		if i > 0 {
-			b.WriteByte(',')
-		}
-		fmt.Fprintf(&b, `{"n":%q,"k":%q,"v":%s,"t":%q}`, strings.TrimPrefix(c.name, "S."), c.key, c.init, c.typ)
+	type cellJSON struct {
+		N string          `json:"n"`
+		K string          `json:"k"`
+		V json.RawMessage `json:"v"`
+		T string          `json:"t"`
 	}
-	b.WriteByte(']')
-	return b.String()
+	out := make([]cellJSON, 0, len(root.Live.cells))
+	for _, c := range root.Live.cells {
+		v := json.RawMessage(c.init)
+		if !json.Valid(v) {
+			v = json.RawMessage("null")
+		}
+		out = append(out, cellJSON{N: strings.TrimPrefix(c.name, "S."), K: c.key, V: v, T: c.typ})
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
 }
 
 func renderNode(n *Node) string {
@@ -444,11 +457,11 @@ func renderNode(n *Node) string {
 	case "select":
 		return fmt.Sprintf(`<select class="ant-select%s" style="%s"><option>▾ %s</option></select>`, dyn, htmlEsc(style), htmlEsc(n.Text))
 	case "tag":
-		return fmt.Sprintf(`<span class="ant-tag %s%s" style="%s">%s</span>`, cls, dyn, htmlEsc(style), htmlEsc(n.Text))
+		return fmt.Sprintf(`<span class="ant-tag %s%s" style="%s"%s>%s</span>`, cls, dyn, htmlEsc(style), live, htmlEsc(n.Text))
 	case "checkbox":
-		return fmt.Sprintf(`<label class="%s%s" style="%s"><input type="checkbox"%s><span class="ant-checkbox"></span>%s</label>`, cls, dyn, htmlEsc(style), live, htmlEsc(n.Text))
+		return fmt.Sprintf(`<label class="%s%s" style="%s"><input type="checkbox" class="ant-checkbox-native"%s%s><span class="ant-checkbox"></span>%s</label>`, cls, dyn, htmlEsc(style), disAttr(n), live, htmlEsc(n.Text))
 	case "switch":
-		return fmt.Sprintf(`<label class="ant-switch%s" style="%s"><input type="checkbox" style="position:absolute;inset:0;width:100%%;height:100%%;margin:0;opacity:0;cursor:pointer"%s>%s</label>`, dyn, htmlEsc(style), live, htmlEsc(n.Text))
+		return fmt.Sprintf(`<label class="ant-switch%s" style="%s"><input type="checkbox" style="position:absolute;inset:0;width:100%%;height:100%%;margin:0;opacity:0;cursor:pointer"%s%s>%s</label>`, dyn, htmlEsc(style), disAttr(n), live, htmlEsc(n.Text))
 	case "slider":
 		lo, hi := n.Attr["data-min"], n.Attr["data-max"]
 		if lo == "" {
@@ -457,40 +470,44 @@ func renderNode(n *Node) string {
 		if hi == "" {
 			hi = "100"
 		}
-		return fmt.Sprintf(`<span class="ant-slider%s" style="%s"><input type="range" min="%s" max="%s"%s></span>`, dyn, htmlEsc(style), htmlEsc(lo), htmlEsc(hi), live)
+		step := ""
+		if sv := n.Attr["data-step"]; sv != "" {
+			step = fmt.Sprintf(` step="%s"`, htmlEsc(sv))
+		}
+		return fmt.Sprintf(`<span class="ant-slider%s" style="%s"><input type="range" min="%s" max="%s"%s%s%s></span>`, dyn, htmlEsc(style), htmlEsc(lo), htmlEsc(hi), step, disAttr(n), live)
 	case "progress":
 		v := n.Attr["data-value"]
 		pctv := 0.0
 		fmt.Sscan(strings.TrimSuffix(v, "%"), &pctv)
 		return fmt.Sprintf(`<div class="ant-progress%s" style="%s"><div class="bar" style="width:%.0f%%"></div></div>`, dyn, htmlEsc(style), pctv)
 	case "alert":
-		return fmt.Sprintf(`<div class="ant-alert %s%s" style="%s">%s</div>`, cls, dyn, htmlEsc(style), htmlEsc(n.Text))
+		return fmt.Sprintf(`<div class="ant-alert %s%s" style="%s"%s>%s</div>`, cls, dyn, htmlEsc(style), live, htmlEsc(n.Text))
 	case "avatar":
-		return fmt.Sprintf(`<span class="ant-avatar %s%s" style="%s">%s</span>`, cls, dyn, htmlEsc(style), htmlEsc(n.Text))
+		return fmt.Sprintf(`<span class="ant-avatar %s%s" style="%s"%s>%s</span>`, cls, dyn, htmlEsc(style), live, htmlEsc(n.Text))
 	case "divider", "hr":
 		return fmt.Sprintf(`<hr class="ant-divider%s" style="%s">`, dyn, htmlEsc(style))
 	case "img":
 		return fmt.Sprintf(`<div class="ph%s" style="%s;min-height:80px">🖼 ui.Image</div>`, dyn, htmlEsc(style))
 	case "card":
 		hd := ""
-		if n.Text != "" {
-			hd = fmt.Sprintf(`<div class="hd">%s</div>`, htmlEsc(n.Text))
+		if n.Text != "" || n.TextJS != "" {
+			hd = fmt.Sprintf(`<div class="hd"%s>%s</div>`, liveAttrsOnly(n, "TextJS"), htmlEsc(n.Text))
 		}
-		return fmt.Sprintf(`<div class="ant-card %s%s" style="%s">%s%s</div>`, cls, dyn, htmlEsc(style), hd, inner)
+		return fmt.Sprintf(`<div class="ant-card %s%s" style="%s"%s>%s%s</div>`, cls, dyn, htmlEsc(style), liveAttrsExcept(n, "TextJS"), hd, inner)
 	case "formitem":
 		lbl := ""
-		if n.Text != "" {
-			lbl = fmt.Sprintf(`<span class="lbl">%s</span>`, htmlEsc(n.Text))
+		if n.Text != "" || n.TextJS != "" {
+			lbl = fmt.Sprintf(`<span class="lbl"%s>%s</span>`, liveAttrsOnly(n, "TextJS"), htmlEsc(n.Text))
 		}
-		return fmt.Sprintf(`<div class="ant-formitem %s%s" style="%s">%s%s</div>`, cls, dyn, htmlEsc(style), lbl, inner)
+		return fmt.Sprintf(`<div class="ant-formitem %s%s" style="%s"%s>%s%s</div>`, cls, dyn, htmlEsc(style), liveAttrsExcept(n, "TextJS"), lbl, inner)
 	case "badge":
 		return fmt.Sprintf(`<span class="ant-badge %s%s" style="%s"><span class="cnt">·</span>%s</span>`, cls, dyn, htmlEsc(style), inner)
 	case "statistic":
-		return fmt.Sprintf(`<div class="ant-statistic %s%s" style="%s"><div>%s</div><div class="v">··</div></div>`, cls, dyn, htmlEsc(style), htmlEsc(n.Text))
+		return fmt.Sprintf(`<div class="ant-statistic %s%s" style="%s"%s><div%s>%s</div><div class="v">··</div></div>`, cls, dyn, htmlEsc(style), liveAttrsExcept(n, "TextJS"), liveAttrsOnly(n, "TextJS"), htmlEsc(n.Text))
 	case "message":
-		return fmt.Sprintf(`<span class="ant-message %s%s" style="%s">%s</span>`, cls, dyn, htmlEsc(style), htmlEsc(n.Text))
+		return fmt.Sprintf(`<span class="ant-message %s%s" style="%s"%s>%s</span>`, cls, dyn, htmlEsc(style), live, htmlEsc(n.Text))
 	case "sidebaritem":
-		return fmt.Sprintf(`<div class="%s%s" style="%s">%s</div>`, cls, dyn, htmlEsc(style), htmlEsc(n.Text))
+		return fmt.Sprintf(`<div class="%s%s" style="%s"%s>%s</div>`, cls, dyn, htmlEsc(style), live, htmlEsc(n.Text))
 	case "icon":
 		return fmt.Sprintf(`<span class="ph%s" style="%s;display:inline-flex">◆</span>`, dyn, htmlEsc(style))
 	case "generic":
@@ -520,10 +537,10 @@ func renderNode(n *Node) string {
 			}
 		}
 		text := ""
-		if n.Text != "" {
-			text = fmt.Sprintf(`<span class="hd"%s>%s</span>`, live, htmlEsc(n.Text))
+		if n.Text != "" || n.TextJS != "" {
+			text = fmt.Sprintf(`<span class="hd"%s>%s</span>`, liveAttrsOnly(n, "TextJS"), htmlEsc(n.Text))
 		}
-		return fmt.Sprintf(`<div class="ant-item%s" style="%s">%s%s%s</div>`, dyn, htmlEsc(style), text, sub, inner)
+		return fmt.Sprintf(`<div class="ant-item%s" style="%s"%s>%s%s%s</div>`, dyn, htmlEsc(style), liveAttrsExcept(n, "TextJS"), text, sub, inner)
 	case "list", "table", "select2":
 		return fmt.Sprintf(`<div class="ph%s" style="%s">%s · %s</div>`, dyn, htmlEsc(style), htmlEsc(n.Tag), htmlEsc(n.Args))
 	case "tooltip":

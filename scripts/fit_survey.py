@@ -46,14 +46,21 @@ def get(path):
 
 results = []
 flagged = []
+failed = []
 for i, name in enumerate(NAMES):
     try:
         r = post("/api/view", {"name": name})
-        if r.get("err"):
-            results.append({"name": name, "err": r["err"]})
+        if r.get("err") or r.get("ok") is not True:
+            msg = r.get("err") or "view switch was not confirmed (ok is not true)"
+            results.append({"name": name, "err": msg})
+            failed.append(f"{name}: {msg}")
             continue
         time.sleep(0.12)  # let the last reflow land
         s = get("/api/stats")
+        if s.get("view") != name:
+            failed.append(f"{name}: stats reports view {s.get('view')!r}")
+            results.append({"name": name, "err": "view switch not confirmed", "view": s.get("view")})
+            continue
         w, h = int(s["w"]), int(s["h"])
         trivial = w < 24 or h < 12
         results.append({"name": name, "w": w, "h": h, "flag": trivial})
@@ -61,10 +68,15 @@ for i, name in enumerate(NAMES):
             flagged.append(f"{name}  {w}x{h}")
     except Exception as e:
         results.append({"name": name, "err": str(e)})
+        failed.append(f"{name}: {e}")
     if (i + 1) % 50 == 0:
         print(f"  {i+1}/{len(NAMES)}")
 
 OUT.write_text(json.dumps(results, indent=1), "utf-8")
-print(f"\ntotal {len(results)} | flagged {len(flagged)}")
+print(f"\ntotal {len(results)} | flagged {len(flagged)} | failed {len(failed)}")
 for f in flagged[:20]:
     print("  FLAG:", f)
+for f in failed[:20]:
+    print("  ERROR:", f)
+if failed:
+    sys.exit(1)

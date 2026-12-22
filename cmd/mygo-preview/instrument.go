@@ -44,6 +44,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 )
 
@@ -83,8 +84,11 @@ type listPkg struct {
 	Export     string
 	GoFiles    []string
 	CgoFiles   []string
+	Deps       []string
 	Standard   bool
 	DepOnly    bool
+	Error      *listError
+	Module     *listModule
 }
 
 const pvHelperFile = "zz_preview_values.go"
@@ -94,7 +98,15 @@ const pvHelperFile = "zz_preview_values.go"
 // package-local helper file to each instrumented package, and writes the
 // overlay. The unmodified sources on disk are never touched.
 func (g *gen) instrument(cfg *config) error {
-	stamp := g.sourceStamp()
+	t := time.Now()
+	// One snapshot serves the stamp, the listing refresh and the type-check:
+	// the supervisor passes the round's; a speculative clone takes its own
+	// (read through its unsaved-buffer override).
+	snap := g.roundSnapshot
+	if snap == nil {
+		snap = g.sourcesSnapshot()
+	}
+	stamp := g.sourceStampFrom(snap)
 	if stamp != "" && stamp == g.instStamp {
 		// The manifest still describes this exact source snapshot. Rewrite
 		// the overlay only when a previous round replaced it (a failed
@@ -116,12 +128,15 @@ func (g *gen) instrument(cfg *config) error {
 	if err := writeBase(); err != nil {
 		return err
 	}
+	g.phase("插桩.stamp", t)
 
-	pkgs, exports, err := g.listLocalPackages()
-	if err != nil {
+	t = time.Now()
+	pkgs, exports, listing := g.packages(snap, false)
+	g.phase("插桩.list", t)
+	if listing == nil {
 		// Instrumentation is an optimization: a project the tool cannot list
 		// here still compiles and reloads the old way.
-		verbosef("values: go list failed: %v", err)
+		verbosef("values: go list failed")
 		g.instStamp = stamp
 		return writeBase()
 	}
@@ -130,32 +145,23 @@ func (g *gen) instrument(cfg *config) error {
 		g.instStamp = stamp
 		return writeBase()
 	}
+	g.checkEpoch = listing.key
 
-	// Type-check every local package in parallel from the export data the Go
-	// command already cached (go list -export produced it). Each check is
+	// Type-check every local package from source, against the export data of
+	// the packages outside the module (see listing.go). Each check is
 	// 50–250 ms; the whole module is a fraction of a rebuild.
-	type result struct {
-		pkg   listPkg
-		units []fileUnit
-		ok    bool
+	t = time.Now()
+	results, stale := g.checkLocalPackages(pkgs, exports, snap, listing.key)
+	if stale {
+		// The cached listing could not answer an import (pruned export
+		// data, a module package it never saw): relist once and check again.
+		verbosef("values: the cached listing could not answer an import; relisting")
+		pkgs, exports, listing = g.packages(snap, true)
+		if listing != nil {
+			results, _ = g.checkLocalPackages(pkgs, exports, snap, listing.key)
+		}
 	}
-	results := make([]result, len(pkgs))
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 4)
-	for i, pkg := range pkgs {
-		wg.Add(1)
-		go func(i int, pkg listPkg) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			units, ok := g.analyzePackage(pkg, exports)
-			if !ok || len(units) == 0 {
-				verbosef("values: skipped %s (ok=%v units=%d)", pkg.ImportPath, ok, len(units))
-			}
-			results[i] = result{pkg: pkg, units: units, ok: ok}
-		}(i, pkg)
-	}
-	wg.Wait()
+	g.phase("插桩.check", t)
 
 	// Initialization functions in one package can call initialization helpers
 	// in another (main's setup -> bootstrap.Init). Resolve one-shot
@@ -171,27 +177,46 @@ func (g *gen) instrument(cfg *config) error {
 			}
 		}
 	}
+	t = time.Now()
 	globalSkip := oneShotFunctionNames(globalUnits)
 	sizes := archSizes()
+	g.phase("插桩.oneshot", t)
+	t = time.Now()
+	skipByAnalysis := map[*pkgAnalysis]map[*types.Func]bool{}
+	sigByAnalysis := map[*pkgAnalysis]string{}
 	for i := range results {
 		for j := range results[i].units {
 			u := &results[i].units[j]
-			localSkip := map[*types.Func]bool{}
-			for _, f := range u.analysis.files {
-				for _, d := range f.Decls {
-					fd, ok := d.(*ast.FuncDecl)
-					if !ok || fd.Body == nil {
-						continue
-					}
-					if fn, ok := u.info.Defs[fd.Name].(*types.Func); ok && globalSkip[fn.FullName()] {
-						localSkip[fn] = true
+			localSkip := skipByAnalysis[u.analysis]
+			if localSkip == nil {
+				localSkip = map[*types.Func]bool{}
+				// One pass per package: every file of it shares the skip set.
+				for _, f := range u.analysis.files {
+					for _, d := range f.Decls {
+						fd, ok := d.(*ast.FuncDecl)
+						if !ok || fd.Body == nil {
+							continue
+						}
+						if fn, ok := u.info.Defs[fd.Name].(*types.Func); ok && globalSkip[fn.FullName()] {
+							localSkip[fn] = true
+						}
 					}
 				}
+				skipByAnalysis[u.analysis] = localSkip
 			}
-			u.sites = collectSites(u.fset, u.astFile, u.src, u.info, u.pkgPath, localSkip, sizes)
+			sig, ok := sigByAnalysis[u.analysis]
+			if !ok {
+				sig = skipSignature(localSkip)
+				sigByAnalysis[u.analysis] = sig
+			}
+			u.sites = g.sitesFor(u.origPath, u.src, sig, func() []siteEdit {
+				return collectSites(u.fset, u.astFile, u.src, u.info, u.pkgPath, localSkip, sizes)
+			})
 		}
 	}
 
+	g.phase("插桩.sites", t)
+	t = time.Now()
 	overlay := make(map[string]string, len(g.baseOverlay)+32)
 	for k, v := range g.baseOverlay {
 		overlay[k] = v
@@ -241,13 +266,23 @@ func (g *gen) instrument(cfg *config) error {
 				u.sites[k].site.Key = key
 				u.sites[k].repl = patchValueKey(u.sites[k].repl, key)
 			}
-			out := u.src
-			for i := len(u.sites) - 1; i >= 0; i-- {
-				s := u.sites[i]
-				out = append(out[:s.start], append([]byte(s.repl), out[s.end:]...)...)
+			// Sites are sorted by offset, so one forward pass writes the
+			// kept bytes between them. Splicing in place from the end copied
+			// the tail once per site: quadratic in the sites of a large file.
+			var outBuf bytes.Buffer
+			outBuf.Grow(len(u.src) + 64*len(u.sites))
+			last := 0
+			for _, s := range u.sites {
+				outBuf.Write(u.src[last:s.start])
+				outBuf.WriteString(s.repl)
+				last = s.end
 			}
+			outBuf.Write(u.src[last:])
+			out := outBuf.Bytes()
 			dst := filepath.Join(pkgOut, filepath.Base(u.origPath))
-			if err := os.WriteFile(dst, out, 0o644); err != nil {
+			// Unchanged instrumented files are not rewritten: a rewrite is
+			// a disk write, a file-watch notification and nothing else.
+			if err := g.writeFileCached(dst, out); err != nil {
 				continue
 			}
 			pkgOverlay[u.origPath] = dst
@@ -261,7 +296,7 @@ func (g *gen) instrument(cfg *config) error {
 		if pkgSites > 0 {
 			helper := g.pvHelperSource(res.pkg.Name)
 			hpath := filepath.Join(pkgOut, pvHelperFile)
-			if err := os.WriteFile(hpath, []byte(helper), 0o644); err != nil {
+			if err := g.writeFileCached(hpath, []byte(helper)); err != nil {
 				continue
 			}
 			for k, v := range pkgOverlay {
@@ -272,6 +307,7 @@ func (g *gen) instrument(cfg *config) error {
 			}
 			overlay[filepath.Join(res.pkg.Dir, pvHelperFile)] = hpath
 			totalSites += pkgSites
+			verbosef("values: %s sites=%d files=%d", res.pkg.ImportPath, pkgSites, len(res.pkg.GoFiles))
 			instrumentedAny = true
 		}
 	}
@@ -286,10 +322,11 @@ func (g *gen) instrument(cfg *config) error {
 	}
 	if instrumentedAny {
 		if b, err := json.MarshalIndent(manifest, "", "  "); err == nil {
-			_ = os.WriteFile(filepath.Join(g.dir, "sites.json"), b, 0o644)
+			_ = g.writeFileCached(filepath.Join(g.dir, "sites.json"), b)
 		}
 	}
 	verbosef("values: instrumented=%v packages=%d sites=%d", instrumentedAny, len(results), totalSites)
+	g.phase("插桩.write", t)
 	return g.writeOverlay(overlay)
 }
 
@@ -348,7 +385,7 @@ func (g *gen) writeOverlay(replace map[string]string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(g.overlay, b, 0o644)
+	return g.writeFileCached(g.overlay, b)
 }
 
 func (g *gen) pvHelperSource(pkgName string) string {
@@ -367,19 +404,40 @@ func (g *gen) pvHelperSource(pkgName string) string {
 // change the compiled program without changing a watched .go file: module
 // metadata, vendor contents, and target-selecting environment.
 func (g *gen) sourceStamp() string {
+	return g.sourceStampFrom(nil)
+}
+
+// sourceStampFrom is sourceStamp answered from a snapshot the round already
+// took; nil reads the tree.
+func (g *gen) sourceStampFrom(snap map[string][]byte) string {
 	h := sha1.New()
-	files := watchFiles(g.root)
-	sort.Strings(files)
-	for _, f := range files {
-		b, err := g.sourceBytes(f)
-		if err != nil {
-			continue
+	if snap != nil {
+		files := make([]string, 0, len(snap))
+		for f := range snap {
+			files = append(files, f)
 		}
-		h.Write([]byte(f))
-		// Line endings are not part of the build: an editor that saves a
-		// buffer with CRLF while its unsaved text used LF must still hit
-		// the speculative build stamped from the buffer.
-		h.Write(bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n")))
+		sort.Strings(files)
+		for _, f := range files {
+			h.Write([]byte(f))
+			// Line endings are not part of the build: an editor that saves a
+			// buffer with CRLF while its unsaved text used LF must still hit
+			// the speculative build stamped from the buffer.
+			h.Write(bytes.ReplaceAll(snap[f], []byte("\r\n"), []byte("\n")))
+		}
+	} else {
+		files := watchFiles(g.root)
+		sort.Strings(files)
+		for _, f := range files {
+			b, err := g.sourceBytes(f)
+			if err != nil {
+				continue
+			}
+			h.Write([]byte(f))
+			// Line endings are not part of the build: an editor that saves a
+			// buffer with CRLF while its unsaved text used LF must still hit
+			// the speculative build stamped from the buffer.
+			h.Write(bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n")))
+		}
 	}
 	h.Write([]byte("\x00hostPkg=" + g.hostPkg + "\x00"))
 	addFile := func(path string) {
@@ -439,87 +497,80 @@ func (g *gen) debugSourceFiles() []string {
 	return watchFiles(g.root)
 }
 
-// listLocalPackages returns the module's packages in the dependency graph of
-// the build target, with the export-data map for the importer.
-func (g *gen) listLocalPackages() ([]listPkg, map[string]string, error) {
-	args := []string{"list", "-modfile=" + g.modfile, "-overlay=" + g.overlay, "-export", "-deps", "-e", "-json", g.target}
-	cmd := exec.Command("go", args...)
-	cmd.Dir = g.root
-	out, err := cmd.Output()
-	if err != nil && len(out) == 0 {
-		return nil, nil, err
+// readOverlayFirst yields a source file as the build sees it: the generated
+// overlay first (the transformed main), then what this generator reads from
+// disk (a speculative clone substitutes its unsaved buffers).
+func (g *gen) readOverlayFirst(path string) ([]byte, error) {
+	if dst, ok := g.baseOverlay[path]; ok {
+		return g.sourceBytes(dst)
 	}
-	dec := json.NewDecoder(bytes.NewReader(out))
-	rootClean := filepath.Clean(g.root) + string(filepath.Separator)
-	genClean := filepath.Clean(g.dir)
-	var pkgs []listPkg
-	exports := map[string]string{}
-	for {
-		var p listPkg
-		if derr := dec.Decode(&p); derr != nil {
-			break
-		}
-		if p.Export != "" {
-			exports[p.ImportPath] = p.Export
-		}
-		if p.Standard || p.Dir == "" || len(p.GoFiles) == 0 || len(p.CgoFiles) > 0 {
-			continue
-		}
-		clean := filepath.Clean(p.Dir)
-		if !strings.HasPrefix(clean+string(filepath.Separator), rootClean) {
-			continue
-		}
-		// Generated state lives under .mygopreview (hostlib copy, prebuild
-		// clones, generated entries): never instrument the preview's own
-		// machinery, whichever directory is the current work dir.
-		if strings.HasPrefix(clean, genClean+string(filepath.Separator)) || clean == genClean ||
-			strings.Contains(string(filepath.Separator)+strings.TrimPrefix(clean, rootClean), string(filepath.Separator)+".mygopreview"+string(filepath.Separator)) {
-			continue
-		}
-		pkgs = append(pkgs, p)
+	if dst, ok := g.overlayPathFor(path); ok {
+		return g.sourceBytes(dst)
 	}
-	sort.Slice(pkgs, func(i, j int) bool { return pkgs[i].ImportPath < pkgs[j].ImportPath })
-	return pkgs, exports, nil
+	return g.sourceBytes(path)
 }
 
-// analyzePackage parses and type-checks one local package and returns the
-// files with their instrumentable literal edits.
-func (g *gen) analyzePackage(pkg listPkg, exports map[string]string) ([]fileUnit, bool) {
-	overlay := g.baseOverlay
-	readFile := func(path string) ([]byte, error) {
-		if dst, ok := overlay[path]; ok {
-			return g.sourceBytes(dst)
-		}
-		if dst, ok := g.overlayPathFor(path); ok {
-			return g.sourceBytes(dst)
-		}
-		return g.sourceBytes(path)
-	}
-	fset := token.NewFileSet()
-	var files []*ast.File
-	var names []string
-	var contents [][]byte
-	for _, name := range pkg.GoFiles {
-		if strings.HasPrefix(name, ".") {
+// parsePackageFiles reads and parses a package's GoFiles. read yields each
+// file's bytes as the build sees it.
+func parsePackageFiles(pkgDir string, goFiles []string, read func(string) ([]byte, error)) (fset *token.FileSet, files []*ast.File, names []string, contents [][]byte, err error) {
+	fset = token.NewFileSet()
+	for _, name := range goFiles {
+		if strings.HasPrefix(name, ".") || name == pvHelperFile {
 			continue
 		}
-		path := filepath.Join(pkg.Dir, name)
-		if path == filepath.Join(pkg.Dir, pvHelperFile) {
-			continue
+		path := filepath.Join(pkgDir, name)
+		b, rerr := read(path)
+		if rerr != nil {
+			verbosef("values: read %s: %v", path, rerr)
+			return fset, nil, nil, nil, rerr
 		}
-		b, err := readFile(path)
-		if err != nil {
-			verbosef("values: read %s: %v", path, err)
-			return nil, false
-		}
-		af, err := parser.ParseFile(fset, path, b, 0)
-		if err != nil {
-			verbosef("values: parse %s: %v", path, err)
-			return nil, false
+		af, perr := parser.ParseFile(fset, path, b, 0)
+		if perr != nil {
+			verbosef("values: parse %s: %v", path, perr)
+			return fset, nil, nil, nil, perr
 		}
 		files = append(files, af)
 		names = append(names, path)
 		contents = append(contents, b)
+	}
+	return fset, files, names, contents, nil
+}
+
+// fileUnits keeps the parsed files that are user source, each ready for the
+// literal rewriting.
+func (g *gen) fileUnits(pkgPath string, files []*ast.File, names []string, contents [][]byte, info *types.Info, fset *token.FileSet, an *pkgAnalysis) []fileUnit {
+	var units []fileUnit
+	for i, file := range files {
+		path := names[i]
+		src := contents[i]
+		// The generated entry file is not user source.
+		if strings.HasSuffix(path, "zz_preview_entry.go") {
+			continue
+		}
+		if _, ok := g.baseOverlay[path]; ok {
+			// Only the transformed main file is in the base overlay; it is
+			// still user source and instrumented below.
+			if path != g.transformedMain {
+				continue
+			}
+		}
+		transformed := path == g.transformedMain
+		units = append(units, fileUnit{
+			origPath: path, src: src, transformed: transformed,
+			analysis: an, astFile: file, info: info, fset: fset, pkgPath: pkgPath,
+		})
+	}
+	return units
+}
+
+// analyzePackage parses and type-checks one local package against export
+// data and returns the files with its instrumentable literal edits. The
+// production path checks from source (listing.go); this form stays for
+// focused tests.
+func (g *gen) analyzePackage(pkg listPkg, exports map[string]string) ([]fileUnit, bool) {
+	fset, files, names, contents, err := parsePackageFiles(pkg.Dir, pkg.GoFiles, g.readOverlayFirst)
+	if err != nil {
+		return nil, false
 	}
 	if len(files) == 0 {
 		verbosef("values: %s has no source files in overlay", pkg.ImportPath)
@@ -548,29 +599,7 @@ func (g *gen) analyzePackage(pkg listPkg, exports map[string]string) ([]fileUnit
 	// process start, not when a view is rebuilt. A runtime value table cannot
 	// re-run them; instrumenting them would turn a real edit into a no-op.
 	an := &pkgAnalysis{files: files, info: info}
-
-	var units []fileUnit
-	for i, file := range files {
-		path := names[i]
-		src := contents[i]
-		// The generated entry file is not user source.
-		if strings.HasSuffix(path, "zz_preview_entry.go") {
-			continue
-		}
-		if _, ok := g.baseOverlay[path]; ok {
-			// Only the transformed main file is in the base overlay; it is
-			// still user source and instrumented below.
-			if path != g.transformedMain {
-				continue
-			}
-		}
-		transformed := path == g.transformedMain
-		units = append(units, fileUnit{
-			origPath: path, src: src, transformed: transformed,
-			analysis: an, astFile: file, info: info, fset: fset, pkgPath: pkg.ImportPath,
-		})
-	}
-	return units, true
+	return g.fileUnits(pkg.ImportPath, files, names, contents, info, fset, an), true
 }
 
 // oneShotUnit is one type-checked package taking part in the initialization
@@ -598,10 +627,16 @@ func oneShotFunctionNames(units []oneShotUnit) map[string]bool {
 	decls := map[string][]*oneShotDecl{}
 	var ordered []*oneShotDecl
 	localPaths := map[string]bool{}
+	var localTypes []types.Type
 	for ui := range units {
 		u := &units[ui]
 		if u.path != "" {
 			localPaths[u.path] = true
+		}
+		for _, obj := range u.info.Defs {
+			if tn, ok := obj.(*types.TypeName); ok && tn != nil {
+				localTypes = append(localTypes, tn.Type())
+			}
 		}
 		for _, file := range u.files {
 			for _, d := range file.Decls {
@@ -626,22 +661,59 @@ func oneShotFunctionNames(units []oneShotUnit) map[string]bool {
 	skipDecls := map[*oneShotDecl]bool{}
 	skipNames := map[string]bool{}
 	var queue []*oneShotDecl
-	var mark func(*oneShotDecl)
-	mark = func(d *oneShotDecl) {
-		if d == nil || skipDecls[d] {
+	// allowDynamic distinguishes the real startup reachability graph from
+	// package-var initializer hints: one dynamic call in an unrelated package
+	// var must not call markAll and silence every hot site in the module.
+	allowDynamic := map[*oneShotDecl]bool{}
+	var mark func(*oneShotDecl, bool)
+	mark = func(d *oneShotDecl, allow bool) {
+		if d == nil {
+			return
+		}
+		if skipDecls[d] {
+			if allow && !allowDynamic[d] {
+				allowDynamic[d] = true
+				queue = append(queue, d) // rescan with dynamic reachability enabled
+			}
 			return
 		}
 		skipDecls[d] = true
+		allowDynamic[d] = allow
 		skipNames[d.fn.FullName()] = true
 		queue = append(queue, d)
 	}
-	// A dynamic call may reach an implementation in any local package (or a
-	// callback through an external interface). With no static target naming
-	// the implementation, disable hot sites for this snapshot rather than
-	// leave a one-off initializer reachable through /api/values.
-	markAll := func() {
-		for _, d := range ordered {
-			mark(d)
+	// A dynamic call must not disable every hot site in the module: one
+	// interface call in a constructor used to do exactly that (markAll).
+	// Instead enumerate the local concrete implementations/methods that can
+	// be dispatched to and mark only those (plus their bodies via the queue).
+	markTargetFn := func(fn *types.Func, dynamic bool) {
+		if fn == nil {
+			return
+		}
+		for _, target := range decls[fn.Origin().FullName()] {
+			mark(target, dynamic)
+		}
+	}
+	markInterfaceMethods := func(iface *types.Interface, method *types.Func, dynamic bool) {
+		if iface == nil || method == nil || iface.NumMethods() == 0 {
+			return
+		}
+		before := len(skipDecls)
+		for _, lt := range localTypes {
+			for _, cand := range []types.Type{lt, types.NewPointer(lt)} {
+				if !types.Implements(cand, iface) {
+					continue
+				}
+				sel := types.NewMethodSet(cand).Lookup(method.Pkg(), method.Name())
+				if sel != nil {
+					if fn, ok := sel.Obj().(*types.Func); ok {
+						markTargetFn(fn, dynamic)
+					}
+				}
+			}
+		}
+		if os.Getenv("MYGO_PREVIEW_VERBOSE") != "" && len(skipDecls) > before {
+			verbosef("values: interface call %s marks %d local method(s)", method.FullName(), len(skipDecls)-before)
 		}
 	}
 	for _, d := range ordered {
@@ -651,46 +723,171 @@ func oneShotFunctionNames(units []oneShotUnit) map[string]bool {
 		// functions are treated as initialization helpers and skipped.
 		nonViewResult := d.fd.Type.Results != nil && len(d.fd.Type.Results.List) > 0 && !returnsUIElement(d.fn)
 		if name == "init" || name == "main" || name == "previewMain" || nonViewResult {
-			mark(d)
+			mark(d, true)
 		}
 	}
-	for len(queue) > 0 {
-		d := queue[len(queue)-1]
-		queue = queue[:len(queue)-1]
-		ast.Inspect(d.body, func(n ast.Node) bool {
+	var scan func(unit *oneShotUnit, root ast.Node, dynamic bool)
+	scan = func(unit *oneShotUnit, root ast.Node, dynamic bool) {
+		// Function literals may be widget callbacks that run many times after
+		// initialization (a.View wired into ui.View, OnClick handlers). Only
+		// references passed at the one-shot level itself are marked.
+		var litSpans [][2]token.Pos
+		ast.Inspect(root, func(n ast.Node) bool {
+			if fl, ok := n.(*ast.FuncLit); ok && fl != nil {
+				litSpans = append(litSpans, [2]token.Pos{fl.Pos(), fl.End()})
+				return false
+			}
+			return true
+		})
+		insideLit := func(n ast.Node) bool {
+			if n == nil {
+				return false
+			}
+			for _, sp := range litSpans {
+				if n.Pos() >= sp[0] && n.End() <= sp[1] {
+					return true
+				}
+			}
+			return false
+		}
+		markLocalFunc := func(fn *types.Func) {
+			if fn == nil {
+				return
+			}
+			markTargetFn(fn, dynamic)
+		}
+		ast.Inspect(root, func(n ast.Node) bool {
+			var markValue func(e ast.Expr)
+			markValue = func(e ast.Expr) {
+				switch a := e.(type) {
+				case *ast.Ident:
+					markLocalFunc(fnOfIdent(unit.info, a))
+				case *ast.SelectorExpr:
+					markLocalFunc(fnOfSelector(unit.info, a))
+				case *ast.CompositeLit:
+					for _, elt := range a.Elts {
+						if kv, ok := elt.(*ast.KeyValueExpr); ok {
+							markValue(kv.Value)
+						} else {
+							markValue(elt)
+						}
+					}
+				case *ast.UnaryExpr:
+					markValue(a.X)
+				case *ast.ParenExpr:
+					markValue(a.X)
+				}
+			}
+			if ds, ok := n.(*ast.DeclStmt); ok {
+				if gd, ok := ds.Decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
+					for _, spec := range gd.Specs {
+						if vs, ok := spec.(*ast.ValueSpec); ok {
+							for _, v := range vs.Values {
+								markValue(v)
+							}
+						}
+					}
+				}
+				return true
+			}
+			if as, ok := n.(*ast.AssignStmt); ok {
+				for _, rhs := range as.Rhs {
+					markValue(rhs)
+				}
+				return true
+			}
 			call, ok := n.(*ast.CallExpr)
 			if !ok {
 				return true
 			}
-			if callee := calledFunc(call.Fun, d.unit.info); callee != nil {
-				if targets := decls[callee.FullName()]; len(targets) > 0 {
+			if callee := calledFunc(call.Fun, unit.info); callee != nil {
+				if targets := decls[callee.Origin().FullName()]; len(targets) > 0 {
 					// Multiple init() declarations share FullName; they all
 					// must be scanned, not just the first one.
 					for _, target := range targets {
-						mark(target)
+						mark(target, dynamic)
 					}
-				} else if (callee.Pkg() != nil && localPaths[callee.Pkg().Path()]) || interfaceReceiver(callee) {
-					markAll()
+				} else if callee.Pkg() == nil && callee.Name() == "Error" {
+					// Predeclared error.Error is never implemented by a local
+					// init-time method; treating it as dynamic dispatch used
+					// to disable every hot site in the module for one err.Error().
+				} else if dynamic {
+					// A method call on an interface can dispatch only to local
+					// concrete types implementing that interface. Mark those
+					// methods, not the whole module (reactive.Reader.Get used
+					// to wipe every hot site in Gallery).
+					if iface := interfaceReceiverType(callee); iface != nil {
+						markInterfaceMethods(iface, callee, dynamic)
+					}
+				}
+				// A function value passed directly to a one-shot helper
+				// (WhenReady(createWindow), register(onLoad)) runs once too.
+				// Skip UI builders/ant options: their callback arguments run
+				// on every render or click and their literals must stay hot.
+				if !insideLit(call) && !uiOwnedPkg(callee) {
+					for _, arg := range call.Args {
+						switch a := arg.(type) {
+						case *ast.Ident:
+							markLocalFunc(fnOfIdent(unit.info, a))
+						case *ast.SelectorExpr:
+							markLocalFunc(fnOfSelector(unit.info, a))
+						}
+					}
 				}
 				return true
 			}
 			if _, isLit := call.Fun.(*ast.FuncLit); isLit {
 				return true
 			}
-			if tv, ok := d.unit.info.Types[call.Fun]; ok && tv.Type != nil && !tv.IsType() && !tv.IsBuiltin() {
+			if tv, ok := unit.info.Types[call.Fun]; ok && tv.Type != nil && !tv.IsType() && !tv.IsBuiltin() {
 				// Function-value or interface-variable call: static resolution
 				// cannot name the target (it may be in any local package). Named
 				// function types and type parameters are callable too; look at
 				// the underlying type instead of requiring *types.Signature
 				// directly.
-				if _, isParam := tv.Type.(*types.TypeParam); isParam {
-					markAll()
+				if !dynamic {
+					// Package-var hint only: direct targets above are enough.
+				} else if tp, isParam := tv.Type.(*types.TypeParam); isParam {
+					iface, _ := tp.Constraint().Underlying().(*types.Interface)
+					markInterfaceMethods(iface, calledMethodByName(call, iface), dynamic)
 				} else if _, isSig := tv.Type.Underlying().(*types.Signature); isSig {
-					markAll()
+					// Function-valued call targets are collected from their
+					// definitions instead: assignment/var/return/composite
+					// literals, call arguments, and interface implementations.
+					// Marking every local function with the same signature here
+					// marked every `func()` sample view one-shot (Gallery went
+					// from 7909 hot sites to 17).
 				}
 			}
 			return true
 		})
+	}
+	// Package-level var initializers also run once at process startup.
+	// Anything they call or reference is not re-evaluated on a rebuild.
+	for ui := range units {
+		u := &units[ui]
+		for _, file := range u.files {
+			for _, decl := range file.Decls {
+				gd, ok := decl.(*ast.GenDecl)
+				if !ok || gd.Tok != token.VAR {
+					continue
+				}
+				for _, spec := range gd.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for _, v := range vs.Values {
+						scan(u, v, true)
+					}
+				}
+			}
+		}
+	}
+	for len(queue) > 0 {
+		d := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		scan(d.unit, d.body, allowDynamic[d])
 	}
 	if os.Getenv("MYGO_PREVIEW_VERBOSE") != "" {
 		keys := make([]string, 0, len(skipNames))
@@ -705,13 +902,75 @@ func oneShotFunctionNames(units []oneShotUnit) map[string]bool {
 	return skipNames
 }
 
-func interfaceReceiver(fn *types.Func) bool {
-	sig, ok := fn.Type().(*types.Signature)
-	if !ok || sig.Recv() == nil {
+func fnOfIdent(info *types.Info, id *ast.Ident) *types.Func {
+	fn, _ := info.Uses[id].(*types.Func)
+	return fn
+}
+
+func fnOfSelector(info *types.Info, sel *ast.SelectorExpr) *types.Func {
+	if s, ok := info.Selections[sel]; ok {
+		if fn, ok := s.Obj().(*types.Func); ok {
+			return fn
+		}
+	}
+	fn, _ := info.Uses[sel.Sel].(*types.Func)
+	return fn
+}
+
+func uiOwnedPkg(fn *types.Func) bool {
+	if fn == nil || fn.Pkg() == nil {
 		return false
 	}
-	_, ok = sig.Recv().Type().Underlying().(*types.Interface)
-	return ok
+	p := fn.Pkg().Path()
+	return strings.HasSuffix(p, "/ui") || strings.HasSuffix(p, "/ant") ||
+		strings.HasSuffix(p, "/style") || strings.Contains(p, "/mygo/ui") ||
+		strings.Contains(p, "/mygo/ant")
+}
+
+func interfaceReceiver(fn *types.Func) bool {
+	return interfaceReceiverType(fn) != nil
+}
+
+func calledMethodByName(call *ast.CallExpr, iface *types.Interface) *types.Func {
+	if iface == nil {
+		return nil
+	}
+	name := ""
+	switch f := call.Fun.(type) {
+	case *ast.SelectorExpr:
+		name = f.Sel.Name
+	case *ast.Ident:
+		name = f.Name
+	}
+	if name == "" {
+		return nil
+	}
+	for i := 0; i < iface.NumMethods(); i++ {
+		if iface.Method(i).Name() == name {
+			return iface.Method(i)
+		}
+	}
+	return nil
+}
+
+func interfaceReceiverType(fn *types.Func) *types.Interface {
+	sig, ok := fn.Type().(*types.Signature)
+	if !ok || sig.Recv() == nil {
+		return nil
+	}
+	t := sig.Recv().Type()
+	if ptr, ok := t.(*types.Pointer); ok {
+		t = ptr.Elem()
+	}
+	if named, ok := t.(*types.Named); ok {
+		if iface, ok := named.Underlying().(*types.Interface); ok {
+			return iface
+		}
+	}
+	if iface, ok := t.Underlying().(*types.Interface); ok {
+		return iface
+	}
+	return nil
 }
 
 // oneShotFunctions is the single-package form used by focused tests.
@@ -776,6 +1035,13 @@ var (
 func archSizes() types.Sizes {
 	archSizesOnce.Do(func() {
 		arch := os.Getenv("GOARCH")
+		// GOARCH may come from `go env -w` rather than this process's
+		// environment; ask the go command so int/uint width follows the build.
+		if out, err := exec.Command("go", "env", "GOARCH").Output(); err == nil {
+			if s := strings.TrimSpace(string(out)); s != "" {
+				arch = s
+			}
+		}
 		if arch == "" {
 			arch = runtime.GOARCH
 		}
@@ -998,15 +1264,14 @@ func collectSites(fset *token.FileSet, file *ast.File, src []byte, info *types.I
 				return false
 			}
 		case *ast.CaseClause:
-			for _, e := range x.List {
-				_ = e // constant-ish case values are left alone
-			}
+			// Case expressions are constant contexts and stay untouched; the
+			// bodies are ordinary runtime code and must be walked recursively.
 			for _, s := range x.Body {
-				walk(s)
+				ast.Inspect(s, walk)
 			}
 			return false
 		case *ast.CallExpr:
-			if skipCall(x, info) {
+			if skipCall(x, info) || isOnceCall(x, info) {
 				return false // constant-requiring builtin: leave untouched
 			}
 			// A conversion to a type parameter cannot name a concrete type
@@ -1045,6 +1310,29 @@ func collectSites(fset *token.FileSet, file *ast.File, src []byte, info *types.I
 		return walk(node)
 	})
 	return edits
+}
+
+// isOnceCall reports calls whose function literal argument runs at most once
+// (sync.Once.Do / OnceFunc / OnceValue / OnceValues). Its literals are not
+// live design-time values: a runtime value swap would report success while
+// the initializer never runs again.
+func isOnceCall(call *ast.CallExpr, info *types.Info) bool {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	switch sel.Sel.Name {
+	case "Do", "OnceFunc", "OnceValue", "OnceValues":
+	default:
+		return false
+	}
+	if id, ok := sel.X.(*ast.Ident); ok {
+		if pn, ok := info.Uses[id].(*types.PkgName); ok && pn.Imported().Path() == "sync" {
+			return true
+		}
+	}
+	t := info.TypeOf(sel.X)
+	return t != nil && strings.Contains(t.String(), "sync.Once")
 }
 
 // skipCall reports calls that must stay compile-time constant expressions:
@@ -1125,6 +1413,11 @@ func expressibleType(t types.Type, pkgPath string, imports map[string]string) (s
 	case *types.Named:
 		obj := x.Obj()
 		if obj == nil {
+			return "", false
+		}
+		// An instantiated generic type needs its type arguments in the
+		// spelling; emitting only the base name cannot compile.
+		if x.TypeArgs() != nil && x.TypeArgs().Len() > 0 {
 			return "", false
 		}
 		if _, ok := x.Underlying().(*types.Basic); !ok {
@@ -1218,7 +1511,10 @@ func patchValueKey(repl string, key uint32) string {
 // for comment-only edits, or ok=false when a recompile is needed. snapshot is
 // the exact disk content the comparison consumed: callers record that, not a
 // fresh read, or a save landing in between would be marked applied unheeded.
-func (g *gen) valueOnlyChanges() (updates []valueUpdate, changed bool, ok bool, snapshot map[string][]byte) {
+// A snapshot passed by the caller is read instead of the disk, so the
+// comparison sees exactly the bytes the round started from and the round
+// reads the tree once.
+func (g *gen) valueOnlyChanges(taken ...map[string][]byte) (updates []valueUpdate, changed bool, ok bool, snapshot map[string][]byte) {
 	if !g.instrumented || len(g.manifest) == 0 || g.content == nil {
 		verbosef("values: no manifest (instrumented=%v manifest=%d content=%d)", g.instrumented, len(g.manifest), len(g.content))
 		return nil, false, false, nil
@@ -1236,9 +1532,22 @@ func (g *gen) valueOnlyChanges() (updates []valueUpdate, changed bool, ok bool, 
 		}
 	}
 	snapshot = make(map[string][]byte, len(files))
+	var read func(string) ([]byte, error)
+	if len(taken) > 0 && taken[0] != nil {
+		read = func(f string) ([]byte, error) {
+			if b, ok := taken[0][f]; ok {
+				return b, nil
+			}
+			// A file the snapshot could not read: ask the disk, so a transient
+			// error is reported rather than taken for identical content.
+			return os.ReadFile(f)
+		}
+	} else {
+		read = os.ReadFile
+	}
 	for _, f := range files {
 		before := g.content[f]
-		now, err := os.ReadFile(f)
+		now, err := read(f)
 		if err != nil {
 			return nil, false, false, nil
 		}
@@ -1279,6 +1588,13 @@ func (g *gen) valueOnlyChanges() (updates []valueUpdate, changed bool, ok bool, 
 		// compiler directives. A comment-only optimization must not skip them.
 		if !sameBuildDirectives(oldBuild, newBuild) {
 			verbosef("values: compiler directive changed in %s", f)
+			return nil, false, false, nil
+		}
+		// A cgo file's C preamble, #cgo flags and //export comments are
+		// compiled into the binary even though go/scanner reports them as
+		// comments. Never take the comment-only shortcut on such a file.
+		if !bytes.Equal(oldBuild, newBuild) && (importsC(oldBuild) || importsC(newBuild)) {
+			verbosef("values: cgo source changed in %s", f)
 			return nil, false, false, nil
 		}
 		oldToks := scanTokens(oldBuild)
@@ -1326,6 +1642,19 @@ func sameBuildDirectives(a, b []byte) bool {
 		}
 	}
 	return true
+}
+
+func importsC(src []byte) bool {
+	f, err := parser.ParseFile(token.NewFileSet(), "", src, parser.ImportsOnly)
+	if err != nil {
+		return false
+	}
+	for _, imp := range f.Imports {
+		if p, err := strconv.Unquote(imp.Path.Value); err == nil && p == "C" {
+			return true
+		}
+	}
+	return false
 }
 
 type buildDirective struct {

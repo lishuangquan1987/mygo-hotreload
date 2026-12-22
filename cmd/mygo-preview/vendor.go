@@ -2,8 +2,6 @@ package main
 
 import (
 	"crypto/sha1"
-	"runtime"
-	"syscall"
 	"encoding/hex"
 	"fmt"
 	"io/fs"
@@ -11,7 +9,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/lishuangquan1987/mygo-hotreload/hostlib"
 )
@@ -32,18 +33,24 @@ const (
 // generated entry, with the driver matching the project's mygo generation,
 // and wires it into the generated modfile.
 func vendorHostlib(root, modfile, dst, hostPkg string) (mygoGen, string, error) {
-	// Re-vendoring costs a `go list -m` and seven file writes on every rebuild;
-	// if the copy already matches this binary's hostlib, keep it.
-	stamp := hostlibStamp(hostPkg)
-	if gen, version, ok := readVendorStamp(dst, stamp); ok {
-		if err := wireModfile(modfile, hostPkg, dst, root); err != nil {
-			return gen, version, err
+	stamp := cachedHostlibStamp(hostPkg)
+	dir, version := cachedMygoModule(root, modfile)
+	gen := cachedGeneration(dir, version)
+	// Re-vendoring costs seven file writes on every rebuild. Keep an existing
+	// copy only when its hostlib stamp AND the project's currently resolved
+	// mygo generation/version agree: go.mod (or a local replace's checked-out
+	// generation) can change while this tool is running, and a cached v1
+	// driver would otherwise be reused forever.
+	if oldGen, oldVersion, ok := readVendorStamp(dst, stamp); ok {
+		sameVersion := version == oldVersion || (version == "" && oldVersion == "")
+		sameGen := gen == oldGen || (gen == "" && sameVersion)
+		if sameVersion && sameGen {
+			if err := wireModfile(modfile, hostPkg, dst, root); err != nil {
+				return oldGen, oldVersion, err
+			}
+			return oldGen, oldVersion, nil
 		}
-		return gen, version, nil
 	}
-
-	dir, version := mygoModule(root, modfile)
-	gen := mygoGeneration(dir)
 	if gen == "" {
 		return "", "", fmt.Errorf("cannot tell which mygo generation %s uses (looked for ui.NewTester signature)", dir)
 	}
@@ -201,6 +208,90 @@ func mygoGeneration(dir string) mygoGen {
 	return ""
 }
 
+// hostlibStamps caches the embedded sources' stamp per host package: the
+// sources cannot change while this binary runs, so hashing them on every
+// round bought nothing.
+var hostlibStamps = struct {
+	mu    sync.Mutex
+	byPkg map[string]string
+}{byPkg: map[string]string{}}
+
+func cachedHostlibStamp(hostPkg string) string {
+	hostlibStamps.mu.Lock()
+	defer hostlibStamps.mu.Unlock()
+	if s, ok := hostlibStamps.byPkg[hostPkg]; ok {
+		return s
+	}
+	s := hostlibStamp(hostPkg)
+	hostlibStamps.byPkg[hostPkg] = s
+	return s
+}
+
+// moduleLookups caches `go list -m` between rounds: the answer only changes
+// when a module file does, while the command loads the whole module graph
+// (a second or more on a large project).
+var moduleLookups = struct {
+	mu    sync.Mutex
+	byKey map[string][2]string
+}{byKey: map[string][2]string{}}
+
+func cachedMygoModule(root, modfile string) (dir, version string) {
+	h := sha1.New()
+	for _, p := range []string{modfile, filepath.Join(root, "go.mod"), filepath.Join(root, "go.sum"), filepath.Join(root, "go.work")} {
+		b, _ := os.ReadFile(p)
+		h.Write([]byte(p))
+		h.Write(b)
+	}
+	key := root + "\x00" + modfile + "\x00" + hex.EncodeToString(h.Sum(nil))
+	moduleLookups.mu.Lock()
+	if v, ok := moduleLookups.byKey[key]; ok {
+		moduleLookups.mu.Unlock()
+		return v[0], v[1]
+	}
+	moduleLookups.mu.Unlock()
+	dir, version = mygoModule(root, modfile)
+	moduleLookups.mu.Lock()
+	moduleLookups.byKey[key] = [2]string{dir, version}
+	moduleLookups.mu.Unlock()
+	return dir, version
+}
+
+// generations caches the generation sniff keyed by the mygo checkout, its
+// version and the newest file time in its ui directory: a local replace's
+// signature change is still noticed, without reading the sources per round.
+var generations = struct {
+	mu    sync.Mutex
+	byKey map[string]mygoGen
+}{byKey: map[string]mygoGen{}}
+
+func cachedGeneration(dir, version string) mygoGen {
+	if dir == "" {
+		return ""
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "ui"))
+	if err != nil {
+		return mygoGeneration(dir)
+	}
+	var newest time.Time
+	for _, e := range entries {
+		if info, ierr := e.Info(); ierr == nil && info.ModTime().After(newest) {
+			newest = info.ModTime()
+		}
+	}
+	key := dir + "\x00" + version + "\x00" + strconv.FormatInt(newest.UnixNano(), 10)
+	generations.mu.Lock()
+	if gen, ok := generations.byKey[key]; ok {
+		generations.mu.Unlock()
+		return gen
+	}
+	generations.mu.Unlock()
+	gen := mygoGeneration(dir)
+	generations.mu.Lock()
+	generations.byKey[key] = gen
+	generations.mu.Unlock()
+	return gen
+}
+
 // wireModfile makes the generated modfile require and replace the vendored
 // host, without touching the project's own go.mod.
 func wireModfile(modfile, hostPkg, dst, root string) error {
@@ -225,12 +316,8 @@ func wireModfile(modfile, hostPkg, dst, root string) error {
 		text = re.ReplaceAllString(text, "")
 		text += "\n" + replaceLine + "\n"
 	}
-	return os.WriteFile(modfile, []byte(text), 0o644)
+	return writeFileIfChanged(modfile, []byte(text))
 }
-
-// createNoWindow is CREATE_NO_WINDOW: the child gets no console of its own and
-// no inherited console to get confused about.
-const createNoWindow = 0x08000000
 
 // goCmdBash runs the same command through a POSIX shell, when one is
 // installed. On Windows the toolchain sometimes cannot be spawned from a
@@ -247,9 +334,7 @@ func goCmdBash(dir string, args ...string) (string, error) {
 	}
 	cmd := exec.Command(sh, "-c", "go "+strings.Join(quoted, " "))
 	cmd.Dir = dir
-	if runtime.GOOS == "windows" {
-		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
-	}
+	configureChildProcess(cmd)
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
@@ -265,6 +350,7 @@ func goCmdShell(dir string, args ...string) (string, error) {
 	}
 	cmd := exec.Command("cmd", "/c", "go "+strings.Join(quoted, " "))
 	cmd.Dir = dir
+	configureChildProcess(cmd)
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
@@ -277,9 +363,7 @@ func goCmdShell(dir string, args ...string) (string, error) {
 func goCmd(dir string, args ...string) (string, error) {
 	cmd := exec.Command("go", args...)
 	cmd.Dir = dir
-	if runtime.GOOS == "windows" {
-		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
-	}
+	configureChildProcess(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil && len(out) == 0 {
 		// Windows sometimes reports a bare exit status with nothing on either

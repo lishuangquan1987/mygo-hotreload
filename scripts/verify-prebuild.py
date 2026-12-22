@@ -28,7 +28,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TOOL = ROOT / ".bin" / "mygo-preview.exe"
+TOOL = ROOT / ".bin" / ("mygo-preview.exe" if os.name == "nt" else "mygo-preview")
 SRC = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "testdata" / "v1app"
 TMP = Path(tempfile.gettempdir()) / "mygo-prebuild-verify"
 
@@ -107,7 +107,7 @@ def main():
         if not url:
             print(text()[-1500:])
             check("preview came up", False)
-            return
+            sys.exit(1)
         cold_s = time.time() - t0
         print("  endpoint", url, "cold %.1fs" % cold_s)
         time.sleep(0.8)
@@ -181,10 +181,13 @@ def main():
             'ui.Text("mygo v1")',
             'ui.Text("mygo v1")\n\t\t\tui.Text(extraTag())', 1)
         f.write_text("// designer note\n" + with_tag, "utf-8")
-        done_base = text().count("重建完成")
-        settled, _ = wait(lambda: text().count("重建完成") > done_base, 60)
+        # Wait for the *new content* itself, not just a 重建完成 log line: the
+        # previous rebuild's line can still be flushing when done_base is read.
+        settled, _ = wait(lambda: stats(url).get("buildErr") == "" and
+                          "EXTRA OFF" in json.loads(get(url, "/api/texts"))["texts"], 180)
         check("new saved file triggers a normal rebuild, not a crash", settled is not None)
-        check("  baseline view shows the new file's value", "EXTRA OFF" in json.loads(get(url, "/api/texts"))["texts"])
+        check("  baseline view shows the new file's value",
+              settled is not None and "EXTRA OFF" in json.loads(get(url, "/api/texts"))["texts"])
         extra_buf = extra_src.replace("EXTRA OFF", "EXTRA ON", 1)
         cached_base = text().count("prebuild: cached")
         hit_base = text().count("prebuild cache hit")
@@ -200,6 +203,9 @@ def main():
         check("  cached build really contains the buffered zero-site edit",
               "EXTRA ON" in json.loads(get(url, "/api/texts"))["texts"])
     finally:
+        if not ok:
+            print("\n--- tool log tail (failed run) ---")
+            print(text()[-8000:])
         try:
             proc.kill()
             proc.wait(timeout=10)

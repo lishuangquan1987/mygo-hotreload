@@ -46,7 +46,9 @@ good build keeps serving meanwhile.
 |---|---|---|
 | `mygoPreview.toolPath` | *(empty)* | optional override; empty uses the bundled tool |
 | `mygoPreview.addr` | `127.0.0.1:5180` | preview address |
-| `mygoPreview.autoFollowCursor` | `false` | follow the cursor automatically (debounced) instead of pressing `alt+p` |
+| `mygoPreview.autoFollowCursor` | `true` | follow the cursor automatically (debounced); turn off to use `alt+p` / CodeLens only |
+| `mygoPreview.autoStart` | `true` | start the preview when a mygo workspace opens and restart it after a crash |
+| `mygoPreview.prebuildUnsaved` | `true` | compile unsaved Go buffers in the background so saving installs the cached build immediately |
 
 ## Requirements
 
@@ -56,3 +58,7 @@ binary itself ships inside this extension — the extension saves Go source
 files and previews them, but it does not need a Go toolchain at runtime
 (the first preview of a project compiles it, which does use the local Go
 toolchain, same as building the project by hand).
+
+The bundled binary currently targets Windows x86-64 (`windows_amd64`); other
+platforms need their own `mygo-preview-<GOOS>_<GOARCH>` build via
+`mygoPreview.toolPath` (or an unpacked source build).

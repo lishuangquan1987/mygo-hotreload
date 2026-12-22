@@ -23,7 +23,9 @@ def host_url() -> str:
 
 
 def click(url, label):
-    req = urllib.request.Request(f"{url}/api/click?text={urllib.parse.quote(label)}")
+    req = urllib.request.Request(f"{url}/api/click",
+                                 data=json.dumps({"text": label}).encode(),
+                                 headers={"Content-Type": "application/json"}, method="POST")
     return json.loads(urllib.request.urlopen(req, timeout=20).read()).get("ok", False)
 
 
@@ -48,9 +50,17 @@ def wire_png(page, out: Path) -> bool:
     if not f:
         print(f"   no wireframe page for {page}")
         return False
-    subprocess.run([EDGE, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--window-size=900,420",
-                    f"--screenshot={out}", f.as_uri()], capture_output=True, timeout=60)
-    return out.exists()
+    try:
+        out.unlink(missing_ok=True)
+    except OSError:
+        pass
+    try:
+        r = subprocess.run([EDGE, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--window-size=900,420",
+                            f"--screenshot={out}", f.as_uri()], capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return False
+    # Never accept yesterday's screenshot when this headless run failed.
+    return r.returncode == 0 and out.exists() and out.stat().st_size > 0
 
 
 if __name__ == "__main__":

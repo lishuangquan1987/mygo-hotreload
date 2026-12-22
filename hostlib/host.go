@@ -23,6 +23,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -102,6 +103,7 @@ type tester interface {
 	Move(x, y float32)
 	Scroll(x, y, dx, dy float32)
 	Type(text string)
+	Compose(text string, caret int)
 	// KeyDown reports whether the key name was recognised.
 	KeyDown(mods []string, key string) bool
 	KeyUp(key string) bool
@@ -167,16 +169,19 @@ type host struct {
 	// dirty is set by every input and by reloads: a repaint can happen inside
 	// the event that causes it, so "no frame pending" does not mean "nothing
 	// changed on screen". It is what makes hover and drag feedback show up.
-	dirty    bool
-	lastPix  []byte
-	rows     []byte         // stride-compaction scratch
-	navLog   []string       // labels the host navigated by (see session.go)
-	views    map[string]any // named views switchable at runtime (see Views)
-	viewName string         // the name of the currently served view, "" for View
-	appW     float32        // the width the app itself asked for, recorded at startup:
-	appH     float32        // returning to the app view restores it
-	maxW     float32        // the fitting ceiling: a focused view never grows past
-	maxH     float32        // the canvas the app originally asked for
+	dirty   bool
+	lastPix []byte
+	rows    []byte   // stride-compaction scratch
+	navLog  []string // labels the host navigated by (see session.go)
+	// pressLabel is the label under a pointer-down, used to remember a real
+	// browser click for navigation replay (same log as /api/click).
+	pressLabel string
+	views      map[string]any // named views switchable at runtime (see Views)
+	viewName   string         // the name of the currently served view, "" for View
+	appW       float32        // the width the app itself asked for, recorded at startup:
+	appH       float32        // returning to the app view restores it
+	maxW       float32        // the fitting ceiling: a focused view never grows past
+	maxH       float32        // the canvas the app originally asked for
 }
 
 // Serve blocks serving the preview UI until the process exits.
@@ -198,7 +203,7 @@ func Serve(o Options) error {
 	}
 
 	watchParent()
-	restoreState(o)
+	stateRestored := restoreState(o)
 	nav := popNavLog(o.NavFile)
 
 	hp := &host{w: o.Width, h: o.Height, scale: 1, opt: o, started: time.Now(), appW: o.Width, appH: o.Height, maxW: o.Width, maxH: o.Height,
@@ -217,7 +222,7 @@ func Serve(o Options) error {
 	// claimed the frame, since the two would fight over the tester.
 	if nav.View != "" {
 		hp.restoreNamedView(nav.View)
-	} else if len(nav.Labels) > 0 {
+	} else if len(nav.Labels) > 0 && !stateRestored {
 		hp.mu.Lock()
 		n := hp.replayNav(nav.Labels)
 		hp.mu.Unlock()
@@ -334,6 +339,9 @@ func Serve(o Options) error {
 		}
 	})
 	mux.HandleFunc("/api/input", func(rw http.ResponseWriter, r *http.Request) {
+		if !requireWrite(rw, r, true) {
+			return
+		}
 		var in input
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			http.Error(rw, err.Error(), 400)
@@ -345,23 +353,30 @@ func Serve(o Options) error {
 	// /api/click clicks the centre of the first element labelled text — how
 	// tests and the page walker navigate without coordinate arithmetic.
 	mux.HandleFunc("/api/click", func(rw http.ResponseWriter, r *http.Request) {
-		text := r.URL.Query().Get("text")
+		// A navigation click mutates app state and the nav log, so it is a
+		// POST+JSON endpoint like /api/input (a cross-site <img> GET can carry
+		// no custom content type and is rejected).
+		if !requireWrite(rw, r, true) {
+			return
+		}
+		var body struct {
+			Text string `json:"text"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(rw, "invalid JSON body", http.StatusBadRequest)
+			return
+		}
+		text := body.Text
 		if text == "" {
-			var body struct {
-				Text string `json:"text"`
-			}
-			json.NewDecoder(r.Body).Decode(&body)
-			text = body.Text
+			http.Error(rw, "text is required", http.StatusBadRequest)
+			return
 		}
 		x, y, ok := hp.clickText(text)
 		if ok {
 			// Navigations are remembered so the view being edited survives a
 			// recompile (see session.go); the cap keeps the log bounded.
 			hp.mu.Lock()
-			hp.navLog = append(hp.navLog, text)
-			if len(hp.navLog) > navLogCap {
-				hp.navLog = hp.navLog[len(hp.navLog)-navLogCap:]
-			}
+			hp.recordNavLocked(text)
 			hp.mu.Unlock()
 		}
 		rw.Header().Set("Content-Type", "application/json")
@@ -372,6 +387,9 @@ func Serve(o Options) error {
 	mux.HandleFunc("/api/navlog", func(rw http.ResponseWriter, r *http.Request) {
 		rw.Header().Set("Content-Type", "application/json")
 		if r.Method == "POST" {
+			if !requireWrite(rw, r, true) {
+				return
+			}
 			// A replay request from the tool: the labels are in the body.
 			var in struct {
 				Labels []string `json:"labels"`
@@ -391,18 +409,23 @@ func Serve(o Options) error {
 	})
 	// /api/dump writes the app's state so the next build can pick it up.
 	mux.HandleFunc("/api/dump", func(rw http.ResponseWriter, r *http.Request) {
-		if !postOnly(rw, r) {
+		if !requireWrite(rw, r, true) {
 			return
 		}
 		hp.dumpMu.Lock()
 		defer hp.dumpMu.Unlock()
 		rw.Header().Set("Content-Type", "application/json")
 		saver, ok := o.App.(StateSaver)
-		if !ok || o.StateFile == "" {
-			fmt.Fprint(rw, `{"ok":false,"reason":"the app does not implement SaveState"}`)
+		_, loaderOK := o.App.(StateLoader)
+		if !ok || !loaderOK || o.StateFile == "" {
+			fmt.Fprint(rw, `{"ok":false,"reason":"the app must implement SaveState and LoadState"}`)
 			return
 		}
+		// SaveState reads the app's fields; serialize it with input/reload
+		// callbacks so the dump is a coherent snapshot instead of a race.
+		hp.mu.Lock()
 		b, err := saver.SaveState()
+		hp.mu.Unlock()
 		if err != nil {
 			fmt.Fprintf(rw, `{"ok":false,"reason":%q}`, err.Error())
 			return
@@ -427,7 +450,7 @@ func Serve(o Options) error {
 	// compiled-in defaults. Epoch makes requests idempotent under retries and
 	// rejects stale ones: only a strictly newer epoch is applied.
 	mux.HandleFunc("/api/values", func(rw http.ResponseWriter, r *http.Request) {
-		if !postOnly(rw, r) {
+		if !requireWrite(rw, r, true) {
 			return
 		}
 		var in struct {
@@ -468,7 +491,7 @@ func Serve(o Options) error {
 	// /api/patchtext rewrites a changed string literal in this process and
 	// repaints: the "changed one label" case needs no recompile at all.
 	mux.HandleFunc("/api/patchtext", func(rw http.ResponseWriter, r *http.Request) {
-		if !postOnly(rw, r) {
+		if !requireWrite(rw, r, true) {
 			return
 		}
 		var in struct {
@@ -492,6 +515,9 @@ func Serve(o Options) error {
 	// /api/rebuild asks the tool to recompile the project. The host cannot do
 	// it itself: the view is compiled into this process.
 	mux.HandleFunc("/api/rebuild", func(rw http.ResponseWriter, r *http.Request) {
+		if !requireWrite(rw, r, false) {
+			return
+		}
 		rw.Header().Set("Content-Type", "application/json")
 		if o.ControlURL == "" {
 			fmt.Fprint(rw, `{"ok":false,"reason":"no control channel (single-process preview)"}`)
@@ -513,19 +539,7 @@ func Serve(o Options) error {
 	// speculatively prebuild it so the save is instant. The host itself never
 	// compiles; without a control channel this is a quiet no-op.
 	mux.HandleFunc("/api/buffer", func(rw http.ResponseWriter, r *http.Request) {
-		if !postOnly(rw, r) {
-			return
-		}
-		// The extension's Node fetch sends no Origin header. A browser page
-		// from another origin gets rejected here and cannot use a simple
-		// text/plain request to feed the compiler; requiring JSON forces a
-		// CORS preflight, which this handler also refuses.
-		if ct := strings.ToLower(r.Header.Get("Content-Type")); !strings.HasPrefix(ct, "application/json") {
-			http.Error(rw, "Content-Type: application/json required", http.StatusUnsupportedMediaType)
-			return
-		}
-		if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host && origin != "https://"+r.Host {
-			http.Error(rw, "cross-origin buffer offer refused", http.StatusForbidden)
+		if !requireWrite(rw, r, true) {
 			return
 		}
 		rw.Header().Set("Content-Type", "application/json")
@@ -557,7 +571,7 @@ func Serve(o Options) error {
 	})
 	// /api/building is pushed by the tool: true while it compiles.
 	mux.HandleFunc("/api/building", func(rw http.ResponseWriter, r *http.Request) {
-		if !postOnly(rw, r) {
+		if !requireWrite(rw, r, true) {
 			return
 		}
 		var in struct {
@@ -590,6 +604,9 @@ func Serve(o Options) error {
 		json.NewEncoder(rw).Encode(map[string]any{"texts": hp.texts()})
 	})
 	mux.HandleFunc("/api/reload", func(rw http.ResponseWriter, r *http.Request) {
+		if !requireWrite(rw, r, false) {
+			return
+		}
 		d, errMsg := hp.reload()
 		rw.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(rw, `{"ms":%.2f,"err":%q,"stats":%s}`,
@@ -605,6 +622,9 @@ func Serve(o Options) error {
 	// ("preview the whole app") — it is rendered at the app's requested size
 	// and not fitted to content, because the app page is meant to fill.
 	mux.HandleFunc("/api/view", func(rw http.ResponseWriter, r *http.Request) {
+		if !requireWrite(rw, r, true) {
+			return
+		}
 		var in struct {
 			Name string `json:"name"`
 		}
@@ -620,7 +640,7 @@ func Serve(o Options) error {
 				hp.viewName = ""
 			}
 			hp.mu.Unlock()
-			fmt.Fprintf(rw, `{"ms":%.2f,"err":%q}`, float64(d.Microseconds())/1000, errMsg)
+			fmt.Fprintf(rw, `{"ok":%t,"ms":%.2f,"err":%q}`, errMsg == "", float64(d.Microseconds())/1000, errMsg)
 			return
 		}
 		hp.mu.Lock()
@@ -636,7 +656,7 @@ func Serve(o Options) error {
 			hp.viewName = in.Name
 		}
 		hp.mu.Unlock()
-		fmt.Fprintf(rw, `{"ms":%.2f,"err":%q}`, float64(d.Microseconds())/1000, errMsg)
+		fmt.Fprintf(rw, `{"ok":%t,"ms":%.2f,"err":%q}`, errMsg == "", float64(d.Microseconds())/1000, errMsg)
 	})
 	mux.HandleFunc("/api/stats", func(rw http.ResponseWriter, r *http.Request) {
 		rw.Header().Set("Content-Type", "application/json")
@@ -645,7 +665,7 @@ func Serve(o Options) error {
 	// /api/builderr is pushed by the mygo-preview tool when a rebuild of the
 	// surrounding project failed: the last good build keeps serving.
 	mux.HandleFunc("/api/builderr", func(rw http.ResponseWriter, r *http.Request) {
-		if !postOnly(rw, r) {
+		if !requireWrite(rw, r, true) {
 			return
 		}
 		var in struct {
@@ -781,6 +801,71 @@ func postOnly(rw http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
+// loopbackHost reports whether a Host/URL authority names this machine's
+// loopback interface. Requiring it blocks DNS rebinding (where a hostile
+// domain resolves to 127.0.0.1 and its Origin then matches Host).
+func loopbackHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// sameOriginRequest rejects browser requests initiated by another site. A
+// loopback listener is still reachable from every page the user visits, so
+// "it listens on 127.0.0.1" is not an authentication boundary. Non-browser
+// clients (curl, the extension's Node fetch, tests) send neither Origin nor
+// Sec-Fetch-Site and remain accepted.
+func sameOriginRequest(r *http.Request) bool {
+	if !loopbackHost(r.Host) {
+		return false
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) || !loopbackHost(u.Host) {
+			return false
+		}
+	}
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
+		return false
+	}
+	return true
+}
+
+// requireWrite guards every state-changing endpoint: POST only, same origin,
+// and (for JSON endpoints) the JSON content type. The content-type check
+// blocks a cross-origin text/plain form even where a browser omits Origin.
+func requireWrite(rw http.ResponseWriter, r *http.Request, jsonBody bool) bool {
+	if !postOnly(rw, r) {
+		return false
+	}
+	if !sameOriginRequest(r) {
+		http.Error(rw, "cross-origin request refused", http.StatusForbidden)
+		return false
+	}
+	if jsonBody {
+		if ct := strings.ToLower(r.Header.Get("Content-Type")); !strings.HasPrefix(ct, "application/json") {
+			http.Error(rw, "Content-Type: application/json required", http.StatusUnsupportedMediaType)
+			return false
+		}
+	}
+	return true
+}
+
+func requireSameOrigin(rw http.ResponseWriter, r *http.Request) bool {
+	if !sameOriginRequest(r) {
+		http.Error(rw, "cross-origin request refused", http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
 // rasterLocked returns the current frame's pixels and id, and reports whether
 // they differ from what the client already has. An idle UI costs a Dirty check
 // and a memcmp, not a rasterise and a PNG encode.
@@ -891,6 +976,7 @@ func (hp *host) reloadLocked() (time.Duration, string) {
 		hp.opt.OnReload()
 	}
 	var v any
+	named := hp.viewName != ""
 	if hp.viewName != "" {
 		v = hp.views[hp.viewName]
 	}
@@ -899,7 +985,7 @@ func (hp *host) reloadLocked() (time.Duration, string) {
 	// recompile follows). The old tester is closed last.
 	old := hp.tt
 	if v != nil {
-		tt, err := newTester(v, hp.w, hp.h)
+		tt, err := newTester(v, hp.fitWidth(), hp.fitHeight())
 		if err != nil {
 			return time.Since(t0), err.Error()
 		}
@@ -908,13 +994,30 @@ func (hp *host) reloadLocked() (time.Duration, string) {
 		old.Close()
 		hp.fitToContent()
 	} else {
-		tt, err := newTester(hp.opt.View, hp.w, hp.h)
+		// The named view vanished from the registry: fall back to the whole
+		// app at the app's own size instead of leaving a stale view name and
+		// a tiny focused window behind.
+		w, h := hp.w, hp.h
+		if named {
+			w, h = hp.appW, hp.appH
+			if w <= 0 {
+				w = 900
+			}
+			if h <= 0 {
+				h = 620
+			}
+		}
+		tt, err := newTester(hp.opt.View, w, h)
 		if err != nil {
 			return time.Since(t0), err.Error()
 		}
 		tt.SetScale(hp.scale)
 		hp.tt = tt
 		old.Close()
+		if named {
+			hp.viewName = ""
+			hp.w, hp.h = w, h
+		}
 	}
 	hp.resetFrame()
 	hp.lastReload = time.Since(t0)
@@ -969,7 +1072,10 @@ func (hp *host) switchView(v any) (time.Duration, string) {
 	// Close the old tester only after the new one exists: on failure the
 	// previous view keeps serving (see reload).
 	old := hp.tt
-	tt, err := newTester(v, hp.w, hp.h)
+	// Measure the new view at the app's full canvas, not at the previous
+	// view's fitted (often much smaller) window: a wrapped layout measured
+	// inside a tiny window is clipped before fitToContent can grow it.
+	tt, err := newTester(v, hp.fitWidth(), hp.fitHeight())
 	if err != nil {
 		return time.Since(t0), err.Error()
 	}
@@ -980,6 +1086,29 @@ func (hp *host) switchView(v any) (time.Duration, string) {
 	hp.resetFrame()
 	hp.notifyFrame()
 	return time.Since(t0), ""
+}
+
+// fitWidth/fitHeight are the canvas dimensions a view must be measured at:
+// the app's originally requested size, falling back to the current size for
+// hosts built directly in tests without Serve.
+func (hp *host) fitWidth() float32 {
+	if hp.maxW > 0 {
+		return hp.maxW
+	}
+	if hp.w > 0 {
+		return hp.w
+	}
+	return 900
+}
+
+func (hp *host) fitHeight() float32 {
+	if hp.maxH > 0 {
+		return hp.maxH
+	}
+	if hp.h > 0 {
+		return hp.h
+	}
+	return 620
 }
 
 // fitToContent sizes the focused view's window to the content's natural
@@ -1002,7 +1131,12 @@ func (hp *host) fitToContent() {
 	// Pass 1: the natural size, measured where nothing is clipped.
 	bw, bh := hp.contentBox()
 	if bw <= 0 || bh <= 0 {
-		return // an empty view: keep the current size
+		// Callers created the tester at fitWidth/fitHeight (the full app
+		// size). Report that same size: the old small window size would map
+		// every browser pointer event to the wrong coordinates on the
+		// full-size frame.
+		hp.w, hp.h = hp.fitWidth(), hp.fitHeight()
+		return
 	}
 	w := min(bw+margin*2, hp.maxW)
 	h := min(bh+margin*2, hp.maxH)
@@ -1182,12 +1316,12 @@ func (hp *host) statsJSON() string {
 	hp.mu.Lock()
 	defer hp.mu.Unlock()
 	return fmt.Sprintf(
-		`{"reloads":%d,"autoReloads":%d,"lastReloadMs":%.2f,"buildMs":%.2f,"frames":%d,"buildErr":%q,"textInput":%t,"uptime":%.1f,`+
+		`{"reloads":%d,"autoReloads":%d,"lastReloadMs":%.2f,"buildMs":%.2f,"frames":%d,"buildErr":%q,"textInput":%t,"ime":%t,"uptime":%.1f,`+
 			`"w":%g,"h":%g,"scale":%g,"frame":%d,"project":%q,"building":%t,"view":%q,"appW":%g,"appH":%g}`,
 		hp.reloads, hp.autoReloads,
 		float64(hp.lastReload.Microseconds())/1000,
 		float64(hp.buildMs.Microseconds())/1000,
-		hp.frames, hp.buildErr, hp.tt.TextInputActive(),
+		hp.frames, hp.buildErr, hp.tt.TextInputActive(), hp.inputMethodAllowed(),
 		time.Since(hp.started).Seconds(),
 		hp.w, hp.h, hp.scale, hp.frameID, hp.opt.Project, hp.building, hp.viewName, hp.appW, hp.appH)
 }
@@ -1204,6 +1338,53 @@ func (hp *host) texts() []string {
 	hp.mu.Lock()
 	defer hp.mu.Unlock()
 	return hp.tt.Texts()
+}
+
+// inputMethodAllowed mirrors the driver's NoInputMethod state when present;
+// older testers without the optional method keep the old IME behavior.
+func (hp *host) inputMethodAllowed() bool {
+	if t, ok := hp.tt.(interface{ InputMethodAllowed() bool }); ok {
+		return t.InputMethodAllowed()
+	}
+	return true
+}
+
+// labelAtLocked finds the smallest labelled element containing the pointer.
+// The lock must be held by the caller. Zero-sized/clipped Find copies are
+// ignored; the smallest match is the control's own label, not a container.
+func (hp *host) labelAtLocked(x, y float32) string {
+	// The v1 driver can answer from one accessibility snapshot; fall back to
+	// Find-per-label only for testers without that optional fast path.
+	if fast, ok := hp.tt.(interface {
+		LabelAt(x, y float32) string
+	}); ok {
+		return fast.LabelAt(x, y)
+	}
+	best, bestArea := "", float32(0)
+	for _, t := range hp.tt.Texts() {
+		r, ok := hp.tt.Find(t)
+		if !ok || r.W <= 0 || r.H <= 0 {
+			continue
+		}
+		if x < r.X || x > r.X+r.W || y < r.Y || y > r.Y+r.H {
+			continue
+		}
+		area := r.W * r.H
+		if best == "" || area < bestArea {
+			best, bestArea = t, area
+		}
+	}
+	return best
+}
+
+func (hp *host) recordNavLocked(label string) {
+	if label == "" {
+		return
+	}
+	hp.navLog = append(hp.navLog, label)
+	if len(hp.navLog) > navLogCap {
+		hp.navLog = hp.navLog[len(hp.navLog)-navLogCap:]
+	}
 }
 
 func (hp *host) find(text string) (rect, bool) {
@@ -1295,17 +1476,18 @@ func (hp *host) scrollStep(p struct{ X, Y float32 }) float32 {
 }
 
 type input struct {
-	Kind string   `json:"kind"`
-	X    float32  `json:"x"`
-	Y    float32  `json:"y"`
-	DX   float32  `json:"dx"`
-	DY   float32  `json:"dy"`
-	Text string   `json:"text"`
-	Key  string   `json:"key"`
-	Mods []string `json:"mods"`
-	Dark bool     `json:"dark"`
-	W    float32  `json:"w"`
-	H    float32  `json:"h"`
+	Kind  string   `json:"kind"`
+	X     float32  `json:"x"`
+	Y     float32  `json:"y"`
+	DX    float32  `json:"dx"`
+	DY    float32  `json:"dy"`
+	Text  string   `json:"text"`
+	Caret int      `json:"caret"`
+	Key   string   `json:"key"`
+	Mods  []string `json:"mods"`
+	Dark  bool     `json:"dark"`
+	W     float32  `json:"w"`
+	H     float32  `json:"h"`
 	// Cap marks a device-preset resize: while a focused view is up, the
 	// preset re-fits the view inside the new width. A drag-resize (Cap unset)
 	// is an explicit size and must stick.
@@ -1327,7 +1509,7 @@ func (hp *host) input(in input) map[string]any {
 			hp.dirty = true
 			d = time.Since(t0)
 			hp.mu.Unlock()
-			return map[string]any{"eventMs": float64(d.Microseconds()) / 1000, "textInput": true}
+			return map[string]any{"eventMs": float64(d.Microseconds()) / 1000, "textInput": true, "ime": hp.inputMethodAllowed()}
 		}
 		hp.mu.Unlock()
 		return map[string]any{"reload": true}
@@ -1336,15 +1518,31 @@ func (hp *host) input(in input) map[string]any {
 	case "click":
 		d = hp.do(func() { hp.tt.Click(in.X, in.Y) })
 	case "pressedown":
-		d = hp.do(func() { hp.tt.Press(in.X, in.Y, in.Mods) })
+		d = hp.do(func() {
+			hp.pressLabel = hp.labelAtLocked(in.X, in.Y)
+			hp.tt.Press(in.X, in.Y, in.Mods)
+		})
 	case "pressup":
-		d = hp.do(func() { hp.tt.Release(in.X, in.Y) })
+		d = hp.do(func() {
+			label := hp.pressLabel
+			hp.pressLabel = ""
+			// A release over the same label completes the click: remember it
+			// so a real browser navigation survives the next rebuild.
+			_, saver := hp.opt.App.(StateSaver)
+			_, loader := hp.opt.App.(StateLoader)
+			if label != "" && !(saver && loader) && hp.labelAtLocked(in.X, in.Y) == label {
+				hp.recordNavLocked(label)
+			}
+			hp.tt.Release(in.X, in.Y)
+		})
 	case "move":
 		d = hp.do(func() { hp.tt.Move(in.X, in.Y) })
 	case "scroll":
 		d = hp.do(func() { hp.tt.Scroll(in.X, in.Y, in.DX, in.DY) })
 	case "type":
 		d = hp.do(func() { hp.tt.Type(in.Text) })
+	case "compose":
+		d = hp.do(func() { hp.tt.Compose(in.Text, in.Caret) })
 	case "keydown":
 		d = hp.do(func() { ignored = !hp.tt.KeyDown(in.Mods, in.Key) })
 	case "keyup":
@@ -1377,6 +1575,7 @@ func (hp *host) input(in input) map[string]any {
 	hp.mu.Lock()
 	hp.dirty = true
 	textInput := hp.tt.TextInputActive()
+	ime := hp.inputMethodAllowed()
 	hp.mu.Unlock()
-	return map[string]any{"eventMs": float64(d.Microseconds()) / 1000, "ignored": ignored, "textInput": textInput}
+	return map[string]any{"eventMs": float64(d.Microseconds()) / 1000, "ignored": ignored, "textInput": textInput, "ime": ime}
 }

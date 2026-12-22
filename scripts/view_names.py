@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TOOL = ROOT / ".bin" / "mygo-preview.exe"
+TOOL = ROOT / ".bin" / ("mygo-preview.exe" if os.name == "nt" else "mygo-preview")
 OUT_DIR = ROOT / ".tmp"
 OUT = OUT_DIR / "view-names.json"
 
@@ -33,15 +33,12 @@ except ValueError as e:
 names = []
 seen = set()
 for e in entries:
-    tail = e["name"].rsplit("/", 1)[-1]          # e.g. "samples/button.Basic"
-    func = tail.split(".")[-1]
-    if e["kind"] == "method":
-        # Recv.Func: the receiver is the second-to-last segment
-        parts = tail.split(".")
-        key = f"{parts[-2]}.{parts[-1]}"
-    else:
-        pkg = tail.split(".")[0] if "." in tail else ""
-        key = f"{pkg}.{func}" if pkg else func
+    # Since the tool computes the exact host registry key (including root-only
+    # methods and cross-package alias collision suffixes), consume it directly
+    # rather than mirroring (and drifting from) the naming algorithm here.
+    key = e.get("key")
+    if not key:
+        continue
     if key not in seen:
         seen.add(key)
         names.append(key)

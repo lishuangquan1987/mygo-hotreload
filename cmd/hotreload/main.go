@@ -130,8 +130,16 @@ func (hp *host) reload() (time.Duration, string) {
 	errMsg := ""
 	if b, err := os.ReadFile(hp.themeFile); err != nil {
 		errMsg = err.Error()
-	} else if msg, err := applyTheme(b); err != nil {
-		errMsg = msg
+	} else {
+		// A manual reload consumed the same on-disk content checkTheme would
+		// read; record it so the next tick does not auto-reload it again.
+		hp.lastTheme = string(b)
+		if fi, serr := os.Stat(hp.themeFile); serr == nil {
+			hp.themeMtime = fi.ModTime()
+		}
+		if msg, err := applyTheme(b); err != nil {
+			errMsg = msg
+		}
 	}
 	hp.tt.Close()
 	hp.tt = ui.NewTester(build, hp.w, hp.h)
@@ -178,9 +186,11 @@ func (hp *host) checkTheme() bool {
 	hp.themeMtime = mt
 	hp.mu.Unlock()
 	_, errMsg := hp.reload()
+	hp.mu.Lock()
 	if errMsg == "" {
 		hp.autoReloads++
 	}
+	hp.mu.Unlock()
 	return true
 }
 

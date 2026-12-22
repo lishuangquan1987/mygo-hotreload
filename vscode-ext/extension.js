@@ -49,6 +49,8 @@ let statusItem = undefined;
 let pollTimer = undefined;
 let restartTimer = undefined;   // pending crash-restart countdown
 let autoStartTimer = undefined; // maybeAutoStart's delayed spawn
+let lifecycleEpoch = 0;        // bumped by stop/deactivate; invalidates in-flight starts
+let disposed = false;          // extension deactivated: never spawn again
 let atChild = undefined;        // a running -at child (killed if stuck / on exit)
 let atRun = 0;                  // -at spawn counter; stale exit handlers must not clear the new run's guard
 let lastBuildErr = '';
@@ -173,21 +175,47 @@ function isLoopbackPreviewUrl(raw) {
   }
 }
 
-function readSessionUrl(uri) {
+function readSession(uri) {
   const f = projectOf(uri);
   if (!f) return undefined;
   try {
     const s = JSON.parse(fs.readFileSync(sessionPathFor(f), 'utf8'));
     if (!s.url || !isLoopbackPreviewUrl(s.url)) return undefined;
-    return s.url.replace(/\/$/, '');
+    return s;
   } catch {
     return undefined;
   }
 }
 
-// The URL the UI should frame: the explicit addr wins (it is what the tool
-// was started with), otherwise whatever session the project published.
+function readSessionUrl(uri) {
+  const s = readSession(uri);
+  return s ? s.url.replace(/\/$/, '') : undefined;
+}
+
+// A loopback URL answering /api/stats with the preview schema is a live
+// preview. HTTP 404/500 (another service on the configured port) and HTML
+// responses must never count as ready.
+async function probePreview(url, timeoutMs = 1500) {
+  if (!isLoopbackPreviewUrl(url)) return false;
+  try {
+    const res = await fetch(url.replace(/\/$/, '') + '/api/stats', { signal: AbortSignal.timeout(timeoutMs) });
+    if (!res.ok) return false;
+    const s = await res.json();
+    return !!s && typeof s.w === 'number' && typeof s.h === 'number' &&
+      typeof s.buildErr === 'string' && typeof s.reloads === 'number';
+  } catch {
+    return false;
+  }
+}
+
+// The URL the UI should frame: a live server's session file (essential with
+// -addr 127.0.0.1:0) wins; the configured address is only a fallback when it
+// has a concrete port.
 function previewUrl() {
+  const fromSession = readSessionUrl(procRoot?.uri) ??
+    readSessionUrl(vscode.window.activeTextEditor?.document.uri);
+  if (fromSession) return fromSession;
+  if (/(^|:)0$/.test(addr())) return undefined;
   return baseUrl();
 }
 
@@ -214,15 +242,28 @@ function activate(context) {
   // A session left behind by a crashed/killed tool makes readSessionUrl look
   // alive while nothing answers. Ping once: a dead session file is removed so
   // the status bar never shows a ghost "live".
-  const url = readSessionUrl();
+  const activeFolder = mygoWorkspaceForActive() ?? projectOf();
+  const startupEpoch = lifecycleEpoch;
+  const url = readSessionUrl(activeFolder?.uri);
   if (url) {
-    fetch(url + '/api/stats', { signal: AbortSignal.timeout(2000) })
-      .then(() => { startPolling(); showPanel(true); })
-      .catch(() => {
-        const f = sessionPathFor(projectOf());
-        if (f) { fs.rmSync(f, { force: true }); }
+    probePreview(url, 2000).then((alive) => {
+      if (startupEpoch !== lifecycleEpoch || disposed) return;
+      if (alive) {
+        if (proc && !proc.killed) return;
+        procRoot = activeFolder;
+        startPolling();
+        showPanel(true);
+        return;
+      }
+      // Only remove the exact dead session we probed: a new preview may have
+      // replaced it while the probe was in flight.
+      const cur = readSession(activeFolder?.uri);
+      if (cur && cur.url.replace(/\/$/, '') === url) {
+        const f = sessionPathFor(activeFolder);
+        if (f) fs.rmSync(f, { force: true });
         log(`cleared a stale session (${url} did not answer)`);
-      });
+      }
+    });
   }
 
   startFollow();
@@ -242,20 +283,8 @@ function activate(context) {
 // another window or another editor) and our own spawn would only fight it.
 async function sessionAlive(folderUri, timeoutMs = 1500) {
   if (!folderUri) return false;
-  let url;
-  try {
-    const s = JSON.parse(fs.readFileSync(sessionPathFor(folderUri), 'utf8'));
-    url = s.url;
-  } catch {
-    return false; // no session file (or unreadable): nothing to yield to
-  }
-  if (!url || !isLoopbackPreviewUrl(url)) return false;
-  try {
-    await fetch(url.replace(/\/$/, '') + '/api/stats', { signal: AbortSignal.timeout(timeoutMs) });
-    return true;
-  } catch {
-    return false;
-  }
+  const s = readSession(folderUri);
+  return !!s && await probePreview(s.url, timeoutMs);
 }
 
 // maybeAutoStart starts the preview when the workspace is a mygo project and
@@ -265,11 +294,20 @@ async function maybeAutoStart() {
   if (!vscode.workspace.getConfiguration('mygoPreview').get('autoStart', true)) return;
   if (proc && !proc.killed) return;
   if (userStopped) return;
-  const folder = isMygoWorkspace();
+  const folder = mygoWorkspaceForActive();
   if (!folder) return;
+  const epoch = lifecycleEpoch;
   // An externally started preview owns this project's session already:
   // spawning a second tool means two hosts fighting over one port.
   if (await sessionAlive(folder.uri)) {
+    if (epoch !== lifecycleEpoch || disposed) return;
+    // Follow the active editor to its own project even when that project is
+    // served by an already-running external preview.
+    if (!proc || proc.killed) {
+      procRoot = folder;
+      startPolling();
+      showPanel(true);
+    }
     log(`auto-start skipped: ${folder.name} already has a live preview session`);
     return;
   }
@@ -277,9 +315,21 @@ async function maybeAutoStart() {
   if (autoStartTimer) clearTimeout(autoStartTimer);
   autoStartTimer = setTimeout(async () => {
     autoStartTimer = undefined;
-    if (userStopped || (proc && !proc.killed) || !isMygoWorkspace()) return;
-    if (await sessionAlive(folder.uri)) return; // appeared while we waited
-    startPreview();
+    if (epoch !== lifecycleEpoch || disposed || userStopped || (proc && !proc.killed) || !folderIsMygo(folder)) return;
+    if (await sessionAlive(folder.uri)) { // appeared while we waited
+      if (epoch !== lifecycleEpoch || disposed || userStopped) return;
+      if (!proc || proc.killed) {
+        procRoot = folder;
+        startPolling();
+        showPanel(true);
+      }
+      return;
+    }
+    // stopPreview/deactivate may have happened during the probe; do not
+    // resurrect a deliberately stopped preview after the settle window.
+    if (epoch !== lifecycleEpoch || disposed || userStopped ||
+        (proc && !proc.killed) || !folderIsMygo(folder)) return;
+    startPreview(folder);
   }, 500);
 }
 
@@ -289,15 +339,29 @@ async function maybeAutoStart() {
 // keeps the panel and status bar unambiguous).
 function isMygoWorkspace() {
   for (const f of vscode.workspace.workspaceFolders ?? []) {
-    try {
-      const gomod = fs.readFileSync(path.join(f.uri.fsPath, 'go.mod'), 'utf8');
-      if (/mygo/i.test(gomod)) return f;
-    } catch { /* no go.mod here */ }
+    if (folderIsMygo(f)) return f;
   }
   return undefined;
 }
 
+function folderIsMygo(f) {
+  try {
+    return /mygo/i.test(fs.readFileSync(path.join(f.uri.fsPath, 'go.mod'), 'utf8'));
+  } catch { return false; }
+}
+
+function mygoWorkspaceForActive() {
+  const uri = vscode.window.activeTextEditor?.document.uri;
+  if (uri) {
+    const wf = vscode.workspace.getWorkspaceFolder(uri);
+    if (wf && folderIsMygo(wf)) return wf;
+  }
+  return isMygoWorkspace();
+}
+
 function deactivate() {
+  disposed = true;
+  lifecycleEpoch++;
   stopFollow();
   stopPolling();
   if (restartTimer) { clearTimeout(restartTimer); restartTimer = undefined; }
@@ -314,6 +378,7 @@ function deactivate() {
 // window mute it: the UI is already in the state the user asked for.
 function handleCrash(code) {
   if (!proc) return; // already cleaned up (spawn 'error' ran before 'exit')
+  const root = procRoot;
   proc = undefined;
   procRoot = undefined;
   stopPolling();
@@ -326,20 +391,33 @@ function handleCrash(code) {
   restartTimer = setTimeout(() => {
     restartTimer = undefined;
     if (userStopped || (proc && !proc.killed)) return;
-    restartDelay = INITIAL_RESTART_DELAY; // a healthy run resets the backoff
-    startPreview();
+    // Do not reset here: only a healthy start (waitSession succeeded) resets
+    // the backoff. Resetting before start made every crash wait exactly 1 s.
+    startPreview(root);
   }, delay);
 }
 
 // --- starting/stopping the tool -------------------------------------------
 
-async function startPreview(uri) {
+function folderForTarget(target) {
+  // A WorkspaceFolder (from auto-start) is already the explicit choice.
+  if (target && target.uri && target.uri.fsPath && target.name) return target;
+  const uri = target && target.fsPath ? target : vscode.window.activeTextEditor?.document.uri;
+  if (uri) {
+    const wf = vscode.workspace.getWorkspaceFolder(uri);
+    if (wf) return wf;
+  }
+  return projectOf(undefined);
+}
+
+async function startPreview(target) {
   if (Date.now() < stoppingUntil) {
     vscode.window.showInformationMessage('mygo preview: the previous instance is still shutting down; try again in a second');
     return;
   }
   if (starting) return;
   starting = true;
+  const epoch = lifecycleEpoch;
   try {
     let tool;
     try {
@@ -348,44 +426,78 @@ async function startPreview(uri) {
       vscode.window.showErrorMessage(`mygo preview: ${e.message}`);
       return;
     }
-    // Which worktree to preview: an explicit file's project, else the best
-    // folder guess. Multi-root workspaces preview the project that owns the
-    // active editor, not blindly folders[0].
-    const folder = projectOf(uri) ?? projectOf(vscode.window.activeTextEditor?.document.uri);
+    // Which worktree to preview: an explicit target, else the project that
+    // owns the active editor (not blindly the first workspace folder).
+    const folder = folderForTarget(target);
     if (!folder) {
       vscode.window.showErrorMessage('mygo preview: open a folder (not a single file) to start the preview');
       return;
     }
     if (proc && !proc.killed) {
+      const sameRoot = procRoot && folder && procRoot.uri.fsPath === folder.uri.fsPath;
+      if (sameRoot) {
+        showPanel();
+        return;
+      }
+      // Multi-root: following a file in another workspace folder replaces the
+      // one-preview-per-window host. Stop it without marking userStopped.
+      const old = proc;
+      proc = undefined;
+      procRoot = undefined;
+      old.kill();
+      killAtChild();
+      stopFollow();
+      stopPolling();
+    }
+    if (epoch !== lifecycleEpoch || disposed) return;
+    // A preview started in a terminal (or by another editor window) owns the
+    // project's session. Adopt it instead of spawning a second tool that
+    // would fight over the same session and port.
+    if (await sessionAlive(folder.uri)) {
+      if (epoch !== lifecycleEpoch || disposed) return;
+      log(`start deferred: ${folder.name} already has a live preview session`);
+      procRoot = folder;
+      startPolling();
       showPanel();
       return;
     }
+    if (epoch !== lifecycleEpoch || disposed) return;
     const args = ['-open=false', '-addr', addr(), folder.uri.fsPath];
     log(`starting: ${tool} ${args.join(' ')}`);
-    proc = spawn(tool, args, { cwd: folder.uri.fsPath });
+    // Any session file left here is stale: sessionAlive just said no live
+    // preview answers it. Removing it keeps waitSession from mistaking the
+    // previous host for this spawn.
+    fs.rmSync(sessionPathFor(folder), { force: true });
+    const child = spawn(tool, args, { cwd: folder.uri.fsPath });
+    proc = child;
     procRoot = folder;
-    proc.stdout.on('data', (d) => log(d.toString().trimEnd()));
-    proc.stderr.on('data', (d) => log(d.toString().trimEnd()));
-    proc.on('error', (e) => {
+    child.stdout.on('data', (d) => log(d.toString().trimEnd()));
+    child.stderr.on('data', (d) => log(d.toString().trimEnd()));
+    child.on('error', (e) => {
       log(`preview failed to start: ${e.message}`);
+      if (proc !== child) return;
       vscode.window.showErrorMessage(`mygo preview: ${e.message}`);
       // A spawn error may never be followed by 'exit' (ENOENT): clean up and
       // restart here, exactly like a crash, or every later startPreview bails
       // at `if (proc && !proc.killed)` on the zombie handle forever.
       handleCrash(-1);
     });
-    proc.on('exit', (code) => {
+    child.on('exit', (code) => {
       log(`preview exited (${code})`);
+      // stop→start may already have installed a newer tool; an old child's
+      // exit must not clear or restart the new one.
+      if (proc !== child) return;
       handleCrash(code);
     });
     // The folder this spawn belongs to, not whatever projectOf(undefined)
     // would guess: multi-root workspaces must wait on their own session.
-    const url = await waitSession(30, folder.uri);
+    const url = await waitSession(30, folder.uri, child);
+    if (epoch !== lifecycleEpoch || disposed) return;
     if (!url) {
       // Two cases: the tool died during the wait (the exit handler already
       // scheduled a restart — saying "not ready" would just be noise the
       // user cannot act on), or the tool is genuinely wedged (tell the user).
-      if (!proc) {
+      if (proc !== child) {
         log('start abandoned: the tool exited while waiting for the host');
         return;
       }
@@ -402,6 +514,7 @@ async function startPreview(uri) {
 }
 
 function stopPreview() {
+  lifecycleEpoch++;
   stopFollow();
   stopPolling();
   // A deliberate stop: auto-start stays off until the session ends, so the
@@ -414,21 +527,24 @@ function stopPreview() {
   proc = undefined;
   procRoot = undefined;
   restartDelay = INITIAL_RESTART_DELAY; // and no crash-restart either
+  if (restartTimer) { clearTimeout(restartTimer); restartTimer = undefined; }
   statusItem.text = '$(debug-stop) mygo: stopped';
   statusItem.command = 'mygoPreview.show';
 }
 
-async function waitSession(seconds, uri) {
+async function waitSession(seconds, uri, child = proc) {
   const deadline = Date.now() + seconds * 1000;
   while (Date.now() < deadline) {
     // The tool dying during the wait must not leave the caller hanging for
     // the full timeout: the exit handler owns the restart decision.
-    if (!proc) return undefined;
-    const url = readSessionUrl(uri) ?? baseUrl();
-    try {
-      await fetch(url + '/api/stats', { signal: AbortSignal.timeout(1500) });
-      return url;
-    } catch { /* host not answering yet */ }
+    if (!child || proc !== child) return undefined;
+    const s = readSession(uri);
+    // session.json is written by the host with the manager PID; matching it
+    // proves the file belongs to this spawn rather than a stale/other host.
+    if (s && s.manager === child.pid && s.url) {
+      const url = s.url.replace(/\/$/, '');
+      if (await probePreview(url, 1200)) return url;
+    }
     await new Promise((r) => setTimeout(r, 250));
   }
   return undefined;
@@ -577,32 +693,94 @@ iframe{width:100%;height:100%;border:0;display:block}
 // silent=true (auto-follow) keeps failures quiet: a cursor parked in a
 // non-view function is normal, not an error worth a popup.
 let atRunningSince = 0;
+let pendingFollow = false;
 // killAtChild stops a running -at child, if any: a stuck one (hung pipe,
 // antivirus scan of the exe) must be killed before a respawn, not left to
-// accumulate concurrent children.
+// accumulate concurrent children. Bumping atRun invalidates every callback
+// belonging to the killed child, not just the next spawn's.
 function killAtChild() {
+  atRun++;
   if (atChild) {
     try { atChild.kill(); } catch { /* already gone */ }
     atChild = undefined;
     atRunningSince = 0;
   }
 }
+
+function drainPendingFollow() {
+  if (!pendingFollow) return;
+  pendingFollow = false;
+  if (!vscode.workspace.getConfiguration('mygoPreview').get('autoFollowCursor', false)) return;
+  previewCursorView(true);
+}
+
+// spawnAt is the single owner of -at child lifecycles: both CodeLens and
+// auto-follow use it, older callbacks are ignored by generation, and the
+// latest pending cursor target runs after the current command exits.
+function spawnAt(file, line, root, tool, opts = {}) {
+  killAtChild();
+  const run = ++atRun;
+  const child = spawn(tool, ['-at', file, '-line', String(line)], { cwd: root });
+  atChild = child;
+  atRunningSince = Date.now();
+  let text = '';
+  child.stdout.on('data', (d) => { text += d; });
+  child.stderr.on('data', (d) => { text += d; });
+  let finished = false;
+  const done = (code, errMsg) => {
+    if (finished || run !== atRun) return; // a newer -at run owns the guard now
+    finished = true;
+    if (atChild === child) {
+      atChild = undefined;
+      atRunningSince = 0;
+    }
+    text = text.trim();
+    log(`-at ${path.basename(file)}${opts.lineSuffix ? ':' + line : ''} → ${text || errMsg || `exit ${code}`}`);
+    if (code !== 0) {
+      if (!opts.silent) {
+        if (opts.popup) {
+          vscode.window.showWarningMessage(`mygo preview: ${text || errMsg || 'that line is not inside a view function'}`);
+        } else {
+          statusItem.text = '$(error) mygo: not a view here';
+        }
+      }
+      drainPendingFollow();
+      return;
+    }
+    const viewName = text.replace('previewing ', '').replace(/\s*\([^)]*ms\)\s*$/, '');
+    statusItem.text = `$(eye) ${viewName}`;
+    if (panel) {
+      panel.title = `mygo: ${viewName.split('/').pop()}`;
+    }
+    if (opts.reveal) showPanel();
+    else refreshPanelFrame();
+    drainPendingFollow();
+  };
+  child.on('error', (e) => done(-1, e.message)); // ENOENT etc.: no exit follows
+  child.on('exit', (code) => done(code));
+}
+
 async function previewCursorView(silent) {
   const editor = vscode.window.activeTextEditor;
-  if (!editor) return;
-  if (!proc || proc.killed) {
+  if (!editor || editor.document.languageId !== 'go') return;
+  const owner = projectOf(editor.document.uri) ?? projectOf();
+  if (!proc || proc.killed || (owner && procRoot && owner.uri.fsPath !== procRoot.uri.fsPath)) {
     // Auto-follow starts the preview itself: that is the Flutter-previewer
     // contract (open the project, the preview is just there). startPreview
     // is re-entrancy guarded; failures surface in the status bar, so a
     // broken setup does not spam popups from cursor moves.
-    await startPreview(editor.document.uri);
-    if (!proc) return;
+    await startPreview(owner ?? editor.document.uri);
+    if ((!proc || proc.killed) && !readSessionUrl(procRoot?.uri)) return;
   }
   // A stuck -at child (hung pipe, antivirus scan of the exe) must not wedge
   // auto-follow forever: 10s is generous for a command that normally takes
   // ~50ms, after that the child is killed so a fresh one can take over.
-  if (atChild && Date.now() - atRunningSince < 10000) return;
-  killAtChild();
+  if (atChild && Date.now() - atRunningSince < 10000) {
+    // Latest target wins: remember that another follow is needed and run it
+    // when the in-flight -at completes instead of dropping the cursor move.
+    pendingFollow = true;
+    return;
+  }
   const file = editor.document.uri.fsPath;
   let tool;
   try {
@@ -612,40 +790,17 @@ async function previewCursorView(silent) {
     return;
   }
   const root = (projectOf(editor.document.uri) ?? projectOf())?.uri.fsPath ?? path.dirname(file);
-  atRunningSince = Date.now();
-  const child = spawn(tool, ['-at', file, '-line', String(editor.selection.active.line + 1)], { cwd: root });
-  atChild = child;
-  const run = ++atRun;
-  let text = '';
-  child.stdout.on('data', (d) => { text += d; });
-  child.stderr.on('data', (d) => { text += d; });
-  const done = (code) => {
-    if (run !== atRun) return; // a newer -at run owns the guard now
-    if (atChild === child) atChild = undefined;
-    text = text.trim();
-    log(`-at ${path.basename(file)} → ${text || `exit ${code}`}`);
-    if (code !== 0) {
-      if (!silent) statusItem.text = '$(error) mygo: not a view here';
-      return;
-    }
-    const viewName = text.replace('previewing ', '').replace(/\s*\([^)]*ms\)\s*$/, '');
-    statusItem.text = `$(eye) ${viewName}`;
-    if (panel) {
-      panel.title = `mygo: ${viewName.split('/').pop()}`;
-    }
-    refreshPanelFrame();
-  };
-  child.on('error', () => done(-1)); // ENOENT etc.: no exit follows
-  child.on('exit', done);
+  spawnAt(file, editor.selection.active.line + 1, root, tool, { silent: !!silent });
 }
 
 // previewViewAt is the CodeLens entry point: the lens already knows the
 // function's line, and clicking it starts the preview first if needed —
 // the WPF-designer flow, one click from code to pixels.
 async function previewViewAt(uri, line) {
-  if (!proc || proc.killed) {
-    await startPreview(uri);
-    if (!proc) return;
+  const owner = projectOf(uri) ?? projectOf();
+  if (!proc || proc.killed || (owner && procRoot && owner.uri.fsPath !== procRoot.uri.fsPath)) {
+    await startPreview(owner ?? uri);
+    if ((!proc || proc.killed) && !readSessionUrl(procRoot?.uri)) return;
   }
   const file = uri.fsPath;
   let tool;
@@ -656,33 +811,8 @@ async function previewViewAt(uri, line) {
     return;
   }
   const root = (projectOf(uri) ?? projectOf())?.uri.fsPath ?? path.dirname(file);
-  killAtChild(); // a stuck -at child must not accumulate: kill before respawning
-  const child = spawn(tool, ['-at', file, '-line', String(line)], { cwd: root });
-  atChild = child;
-  let text = '';
-  child.stdout.on('data', (d) => { text += d; });
-  child.stderr.on('data', (d) => { text += d; });
-  child.on('error', (e) => {
-    atChild = undefined;
-    log(`-at ${path.basename(file)}:${line} → error: ${e.message}`);
-    vscode.window.showErrorMessage(`mygo preview: -at failed (${e.message})`);
-  });
-  child.on('exit', (code) => {
-    if (atChild === child) atChild = undefined;
-    text = text.trim();
-    log(`-at ${path.basename(file)}:${line} → ${text || `exit ${code}`}`);
-    if (code !== 0) {
-      vscode.window.showWarningMessage(`mygo preview: ${text || 'that line is not inside a view function'}`);
-      return;
-    }
-    const viewName = text.replace('previewing ', '').replace(/\s*\([^)]*ms\)\s*$/, '');
-    statusItem.text = `$(eye) ${viewName}`;
-    if (panel) {
-      panel.title = `mygo: ${viewName.split('/').pop()}`;
-    }
-    refreshPanelFrame();
-    showPanel();
-  });
+  pendingFollow = false; // an explicit CodeLens click supersedes auto-follow
+  spawnAt(file, line, root, tool, { popup: true, reveal: true, lineSuffix: true });
 }
 
 // refreshPanelFrame opens the panel if it is not open yet. The framed page
@@ -753,6 +883,7 @@ function startFollow() {
 }
 function stopFollow() {
   if (followPending) { clearTimeout(followPending); followPending = undefined; }
+  pendingFollow = false;
   for (const t of prebuildOffers.values()) clearTimeout(t);
   prebuildOffers.clear();
 }
@@ -825,6 +956,7 @@ async function pollOnce() {
   }
   try {
     const res = await fetch(url + '/api/stats', { signal: AbortSignal.timeout(2000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const s = await res.json();
     if (s.buildErr) {
       if (s.buildErr !== lastBuildErr) {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,9 +28,9 @@ type Entry struct {
 	Current bool `json:"current,omitempty"`
 }
 
-// registryWrite publishes this preview. Every running preview writes one file
-// keyed by its project path, so a second run of the same project replaces the
-// stale entry instead of piling up.
+// registryWrite publishes this preview under a project key plus PID. Two
+// concurrently running previews of the same project must not overwrite and
+// later delete each other's entry; dead entries are filtered by registryList.
 func registryWrite(dir string, e Entry) string {
 	if dir == "" {
 		return ""
@@ -42,7 +43,7 @@ func registryWrite(dir string, e Entry) string {
 	if err != nil {
 		return ""
 	}
-	path := filepath.Join(dir, e.ID+".json")
+	path := filepath.Join(dir, e.ID+"-"+strconv.Itoa(e.PID)+".json")
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o644); err != nil {
 		return ""
@@ -112,9 +113,26 @@ func registryList(dir string, self int) []Entry {
 	}
 	wg.Wait()
 
-	out := entries[:0]
+	var out []Entry
+	byProject := map[string]int{}
 	for i, e := range entries {
 		if alive[i] || e.Current {
+			key := e.Path
+			if key == "" {
+				key = e.ID
+			}
+			if idx, ok := byProject[key]; ok {
+				old := out[idx]
+				// One row per project even if two tools race on the same
+				// directory: the current host wins locally, otherwise keep
+				// the most recently started instance.
+				if e.Current || (!old.Current && (e.Started > old.Started ||
+					(e.Started == old.Started && e.PID > old.PID))) {
+					out[idx] = e
+				}
+				continue
+			}
+			byProject[key] = len(out)
 			out = append(out, e)
 		}
 	}

@@ -12,12 +12,13 @@ package main
 // Options.Views: a bare function name ("Basic") or a method ("Recv.View").
 
 import (
+	"crypto/sha1"
 	"encoding/json"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"net/url"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -56,17 +57,23 @@ func runAt(file string, line int) {
 		fatal("%s has no usable url", sessionPath)
 	}
 
-	// Candidates in registration order: the bare function name (same-package
-	// views register that way), Dir.Func (cross-package views register under
-	// their package's directory stem — collectCrossViews uses the directory,
-	// not the file), and Recv.Func for methods. The first the host knows
-	// wins; each try is a fast in-process swap.
-	stem := filepath.Base(filepath.Dir(abs))
-	candidates := []string{name}
+	// Try the registration matching this file's package first, then the bare
+	// name fallback for a single-package preview. Putting the bare name first
+	// made a two-package preview silently switch to another package's
+	// same-named view.
+	stem := pathIdent(filepath.Dir(abs))
+	candidates := []string{stem + "." + name, name}
 	if i := strings.LastIndexByte(name, '.'); i >= 0 {
-		candidates = append(candidates, name[i+1:]) // Recv.View → bare fallback
+		candidates = []string{name, name[i+1:]} // Recv.View, then bare fallback
 	} else {
-		candidates = append(candidates, stem+"."+name) // func → pkg-qualified
+		// Mirrors collectCrossViews' collision suffix for two packages that
+		// sanitise to the same identifier (foo-bar / foo_bar).
+		sum := sha1.Sum([]byte(filepath.ToSlash(filepath.Dir(abs))))
+		candidates = []string{
+			stem + "." + name,
+			fmt.Sprintf("%s_%x.%s", stem, sum[:3], name),
+			name,
+		}
 	}
 	var lastErr string
 	for _, cand := range candidates {
@@ -94,13 +101,22 @@ func trySwitch(base, name string) (ms float64, errStr string, ok bool) {
 		return 0, err.Error(), false
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Sprintf("the preview answered HTTP %d", resp.StatusCode), false
+	}
 	var out struct {
+		OK  bool    `json:"ok"`
 		MS  float64 `json:"ms"`
 		Err string  `json:"err"`
 	}
-	json.NewDecoder(resp.Body).Decode(&out)
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return 0, fmt.Sprintf("invalid /api/view response: %v", err), false
+	}
 	if out.Err != "" {
 		return out.MS, out.Err, false
+	}
+	if !out.OK {
+		return out.MS, "the preview did not confirm the view switch", false
 	}
 	return out.MS, "", true
 }
@@ -110,11 +126,15 @@ func trySwitch(base, name string) (ms float64, errStr string, ok bool) {
 // (scroll-to-find included). It is the fallback for views that live in other
 // packages than the one the preview was started for.
 func clickLabel(base, label string) error {
-	resp, err := httpClient.Get(base + "/api/click?text=" + url.PathEscape(label))
+	body, _ := json.Marshal(map[string]string{"text": label})
+	resp, err := httpClient.Post(strings.TrimSuffix(base, "/")+"/api/click", "application/json", strings.NewReader(string(body)))
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("the preview answered HTTP %d", resp.StatusCode)
+	}
 	var out struct {
 		OK bool `json:"ok"`
 	}

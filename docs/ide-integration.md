@@ -301,10 +301,11 @@ mygo-preview -list ./gallery            # 待实现
 | 接口 | 方法 | 说明 |
 |---|---|---|
 | `/api/view` | POST | `{"name":"<key>"}` 切换到注册视图（进程内，毫秒级，fit-to-content）；`{"name":"__app__"}` 返回应用主视图并恢复应用尺寸 |
+| `/api/click` | POST | `{"text":"<label>"}` 点击标签中央（应用自身侧栏导航与测试通道）；导航日志会记住该标签 |
 | `/api/navlog` | GET/POST | GET 取导航日志；POST `{"labels":[…]}` 在新宿主上重放 |
 | `/api/stats` 新字段 | — | `view`（当前命名视图，""=整应用）、`appW/appH`（应用真实请求尺寸，聚焦模式下页面用它显示"应用默认"） |
 | `-at FILE -line N` | CLI | 编辑器键位直连：解析光标所在视图并切换，不编译 |
-| `-list` | CLI | 输出全部可预览视图 JSON（name/pkg/file/kind/isMain），插件做"文件→视图"映射 |
+| `-list` | CLI | 输出全部可预览视图 JSON（name/pkg/file/line/kind/isMain/recv，另有 key=当前目录预览实际注册的 /api/view 键；不可切换的视图无 key），插件做"文件→视图"映射 |
 | `Options.Views` | hostlib | 入口生成器注册的命名视图表（同模块全部包的函数视图 + 本包方法视图） |
 | `Options.NavFile` | hostlib | 导航记忆文件：`{"labels":[…],"view":"…"}`，消费一次（同 StateFile 语义） |
 | `/api/values` | POST | 设计值热更新：`{"epoch":<int64>,"values":[{"k":<key>,"kind":"string\|int\|uint\|float\|bool",…}]}`，`epoch` 不大于已应用值时返回 `{"ok":true,"stale":true}`；成功 `{"ok":true,"epoch":…,"count":N,"reloadMs":…}` |
@@ -315,9 +316,10 @@ mygo-preview -list ./gallery            # 待实现
 
 ### nav.json 的恢复顺序
 
-1. `view` 非空：精确恢复命名视图（编辑器光标语义）
-2. 否则 `labels` 非空：按序重放标签点击（应用自身导航语义）
-3. 都没有：冷启动主页（原有行为）
+1. `/api/click`（POST JSON `{"text":"…"}`）或页面真实点击记录 `labels`；带 `SaveState+LoadState` 的应用在重建后先恢复完整状态，恢复成功时不再重放点击（避免有副作用的点击执行两次），真实点击也不会记入标签日志
+2. `view` 非空：精确恢复命名视图（编辑器光标语义）
+3. 否则 `labels` 非空且未恢复状态：按序重放标签点击（应用自身导航语义）
+4. 都没有：冷启动主页（原有行为）
 
 ### 二进制随扩展分发
 

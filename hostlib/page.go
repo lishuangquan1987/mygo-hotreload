@@ -57,10 +57,12 @@ body.focus .frame{padding-right:44px} /* room for the grip inside the card */
 border-radius:4px;opacity:.35;
 background:repeating-linear-gradient(135deg,#999 0 2px,transparent 2px 5px)}
 #grip:hover{opacity:.8}
+#ime{position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;border:0;padding:0;resize:none}
 footer{padding:6px 14px;border-top:1px solid #26262c;color:#7c7c86;display:flex;gap:16px;flex:none;background:#16161a}
 kbd{background:#23232a;border:1px solid #34343d;border-bottom-width:2px;border-radius:4px;padding:0 4px;font-size:11px}
 #hint{color:#5d5d66}
 </style></head><body>
+<textarea id="ime" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="preview input"></textarea>
 <header>
   <div class="brand">` + title + ` <span>· mygo 原生 UI，无窗口预览</span></div>
   <select id="proj" title="切换到另一个正在预览的项目" hidden></select>
@@ -96,6 +98,27 @@ var viewName = '';         // the named view being previewed ("" = the whole app
 var frameId = 0;           // last frame we hold
 var dark = false;
 var inFlight = false, again = false, lastChange = 0, idleMs = 40;
+var pollTimer = 0;
+var ime = document.getElementById('ime');
+var composing = false;
+var imeAllowed = true;
+function syncIme(active) {
+  if (active && imeAllowed) {
+    if (document.activeElement !== ime) { try { ime.focus({preventScroll: true}); } catch (e) { ime.focus(); } }
+  } else if (document.activeElement === ime) {
+    ime.blur();
+  }
+}
+ime.addEventListener('compositionstart', function () { composing = true; });
+ime.addEventListener('compositionupdate', function (e) {
+  if (e.data) send({kind: 'compose', text: e.data, caret: e.data.length});
+});
+ime.addEventListener('compositionend', function (e) {
+  composing = false;
+  if (e.data) send({kind: 'type', text: e.data});
+  else send({kind: 'compose', text: '', caret: 0}); // explicit cancel
+  ime.value = '';
+});
 
 // ---- input queue -----------------------------------------------------------
 // Pointer moves are coalesced (only the last position matters); every other
@@ -121,13 +144,19 @@ async function pump() {
       });
       if (res.ok) {
         var j = await res.json();
+        if (typeof j.ime === 'boolean') imeAllowed = j.ime;
+        if (typeof j.textInput === 'boolean') syncIme(j.textInput);
         if (j.reload) doReload();
       }
       if (ev.kind === 'resize' || ev.kind === 'scale') await syncStats();
     }
   } catch (e) {
-    // A hiccup must not stop the preview: drop the backlog and carry on.
-    queue.length = 0;
+    // A transient network failure must not lose a release/keyup or the rest
+    // of a typing burst: put the in-flight event back and retry shortly.
+    if (typeof ev !== 'undefined') queue.unshift(ev);
+    pumping = false;
+    setTimeout(pump, 250);
+    return;
   }
   pumping = false;
   tick();
@@ -136,7 +165,15 @@ async function pump() {
 // ---- frames ----------------------------------------------------------------
 // /frame.raw answers 204 when nothing changed since ?since=N, so polling is
 // cheap on an idle UI and instant on a hover.
+function scheduleTick(ms) {
+  if (pollTimer) { clearTimeout(pollTimer); pollTimer = 0; }
+  pollTimer = setTimeout(function () { pollTimer = 0; tick(); }, ms);
+}
 async function tick() {
+  // Every entry point (pump, SSE, timer) shares one timer slot. Without this
+  // clear, each interaction could leave the previous timer alive and spawn
+  // another independent polling chain.
+  if (pollTimer) { clearTimeout(pollTimer); pollTimer = 0; }
   if (inFlight) { again = true; return; }
   inFlight = true;
   var t0 = performance.now();
@@ -164,7 +201,7 @@ async function tick() {
   }
   inFlight = false;
   if (again || queue.length) { again = false; tick(); }
-  else setTimeout(tick, idleMs);
+  else scheduleTick(idleMs);
 }
 
 // ---- geometry --------------------------------------------------------------
@@ -185,6 +222,8 @@ function syncStats() {
     else if (s.buildErr) { stateEl.textContent = '有编译错误'; stateEl.classList.remove('ready'); }
     else { stateEl.textContent = '已就绪'; stateEl.classList.add('ready'); }
     viewName = s.view || '';
+    if (typeof s.ime === 'boolean') imeAllowed = s.ime;
+    if (typeof s.textInput === 'boolean') syncIme(s.textInput);
     // A named view is a component under the designer's cursor: frame it like
     // a widget (white card, centred, readable) and offer the way back to the
     // whole application. The app's own view keeps the window look.
@@ -258,23 +297,29 @@ var NAMED = ['Enter','Escape','Backspace','Delete','Insert','Tab','Home','End','
              'F1','F2','F3','F4','F5','F6','F7','F8','F9','F10','F11','F12'];
 var heldKeys = Object.create(null);
 window.addEventListener('keydown', function (e) {
+  if (e.isComposing || composing || e.keyCode === 229) return; // IME owns these keys
+  var altGr = !!(e.getModifierState && e.getModifierState('AltGraph'));
   var m = modsof(e);
-  if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
+  if (e.key.length === 1 && !e.metaKey && (!e.ctrlKey || altGr) && (!e.altKey || altGr)) {
     if (e.key === 'r' || e.key === 'R') {
-      send({kind: 'reloadOrType', text: e.key}); e.preventDefault(); return;
+      if (!altGr) { send({kind: 'reloadOrType', text: e.key}); e.preventDefault(); return; }
     }
     send({kind: 'type', text: e.key});
     e.preventDefault();
     return;
   }
-  if (NAMED.indexOf(e.key) >= 0) { send({kind: 'keydown', key: e.key, mods: m}); e.preventDefault(); return; }
-  if ((e.ctrlKey || e.metaKey) && e.key.length === 1) {
+  if (NAMED.indexOf(e.key) >= 0) {
+    heldKeys[e.code || e.key] = e.key;
+    send({kind: 'keydown', key: e.key, mods: m}); e.preventDefault(); return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.length === 1 && !altGr) {
     heldKeys[e.code || e.key] = e.key.toUpperCase();
     send({kind: 'keydown', key: e.key.toUpperCase(), mods: m});
     e.preventDefault();
   }
 });
 window.addEventListener('keyup', function (e) {
+  if (e.isComposing || composing || e.keyCode === 229) return;
   var held = heldKeys[e.code || e.key];
   if (held) {
     delete heldKeys[e.code || e.key];
@@ -290,6 +335,15 @@ window.addEventListener('keyup', function (e) {
   if (NAMED.indexOf(e.key) >= 0) send({kind: 'keyup', key: e.key, mods: modsof(e)});
   else if (e.key.length === 1) send({kind: 'keyup', key: e.key.toUpperCase(), mods: modsof(e)});
 });
+window.addEventListener('blur', function () {
+  // The window may lose focus while a key is held; no DOM keyup will arrive.
+  // Release everything the host still considers down, including keys sent
+  // via Tester.Key (v0) whose matching keyup would otherwise never come.
+  for (var code in heldKeys) {
+    send({kind: 'keyup', key: heldKeys[code]});
+    delete heldKeys[code];
+  }
+});
 
 // ---- toolbar ---------------------------------------------------------------
 // The reload button (and r) asks the tool to recompile. The tool decides:
@@ -298,14 +352,19 @@ window.addEventListener('keyup', function (e) {
 function doReload() {
   stateEl.textContent = '重建中…';
   stateEl.classList.remove('ready');
-  fetch('/api/rebuild', {method: 'POST'}).then(function (r) { return r.json(); }).then(function (j) {
+  fetch('/api/rebuild', {method: 'POST', headers: {'content-type': 'application/json'}}).then(function (r) { return r.json(); }).then(function (j) {
     if (!j.ok) { stateEl.textContent = j.reason || '无法重建'; return; }
     // Poll until the tool clears the building flag.
     var tries = 0;
-    var wait = setInterval(function () {
+    if (doReload.timer) clearInterval(doReload.timer);
+    doReload.timer = setInterval(function () {
       tries++;
-      syncStats();
-      if (tries > 120) clearInterval(wait);
+      syncStats().then(function (s) {
+        if ((s && !s.building) || tries > 120) {
+          clearInterval(doReload.timer);
+          doReload.timer = 0;
+        }
+      });
     }, 250);
   }).catch(function () { stateEl.textContent = '重建请求失败'; });
 }
@@ -337,6 +396,27 @@ themeBtn.onclick = function () {
 // focus mode — the whole app is a real window, not a design surface.
 var grip = document.getElementById('grip');
 var dragging = false, dragW = 0, dragH = 0, lastX = 0, lastY = 0;
+var resizeReq = null, resizeBusy = false, resizeWaiters = [];
+function queueResize(w, h) {
+  resizeReq = {w: Math.round(w), h: Math.round(h)};
+  if (resizeBusy) return;
+  resizeBusy = true;
+  (async function () {
+    while (resizeReq) {
+      var req = resizeReq; resizeReq = null;
+      try {
+        await fetch('/api/input', {method: 'POST', headers: {'content-type': 'application/json'},
+          body: JSON.stringify({kind: 'resize', w: req.w, h: req.h})});
+      } catch (e) { /* the next move retries */ }
+    }
+    resizeBusy = false;
+    var ws = resizeWaiters; resizeWaiters = [];
+    ws.forEach(function (resolve) { resolve(); });
+  })();
+}
+function resizeIdle() {
+  return resizeBusy ? new Promise(function (resolve) { resizeWaiters.push(resolve); }) : Promise.resolve();
+}
 function gripVisible() { return document.body.classList.contains('focus'); }
 grip.addEventListener('pointerdown', function (e) {
   if (!gripVisible()) return;
@@ -350,24 +430,26 @@ grip.addEventListener('pointermove', function (e) {
   lastX = e.clientX; lastY = e.clientY;
   dragW = Math.max(24, Math.min(1600, dragW + dx));
   dragH = Math.max(24, Math.min(1600, dragH + dy));
-  // Resize directly, not through the queue: the queue coalesces moves and
-  // the card needs every intermediate size or the drag lags behind.
-  fetch('/api/input', {method: 'POST', headers: {'content-type': 'application/json'},
-    body: JSON.stringify({kind: 'resize', w: Math.round(dragW), h: Math.round(dragH)})});
+  // Serialize resize requests and always send the latest size last: parallel
+  // fetches can commit out of order and snap the card back to an old size.
+  queueResize(dragW, dragH);
   e.preventDefault(); e.stopPropagation();
 });
 grip.addEventListener('pointerup', function (e) {
   if (!dragging) return;
   dragging = false;
   grip.releasePointerCapture(e.pointerId);
-  syncStats();
+  queueResize(dragW, dragH);
+  resizeIdle().then(function () { return syncStats(); });
   e.preventDefault();
 });
 grip.addEventListener('dblclick', function () {
   // Double-click returns to the content-fitted size.
   if (!gripVisible()) return;
-  fetch('/api/view', {method: 'POST', headers: {'content-type': 'application/json'},
-    body: JSON.stringify({name: viewName})}).then(function () { return syncStats(); });
+  resizeIdle().then(function () {
+    return fetch('/api/view', {method: 'POST', headers: {'content-type': 'application/json'},
+      body: JSON.stringify({name: viewName})});
+  }).then(function () { return syncStats(); });
 });
 
 // ---- project switcher ------------------------------------------------------

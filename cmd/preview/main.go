@@ -13,11 +13,13 @@ import (
 	"log"
 	"net/http"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
-	"github.com/egoist/mygo/ui"
 	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
 )
 
 // ---- the app's view -------------------------------------------------------
@@ -226,18 +228,18 @@ func (hp *host) cursor() string {
 }
 
 type input struct {
-	Kind  string  `json:"kind"`
-	X     float32 `json:"x"`
-	Y     float32 `json:"y"`
-	DX    float32 `json:"dx"`
-	DY    float32 `json:"dy"`
-	Text  string  `json:"text"`
-	Key   string  `json:"key"`
-	Code  string  `json:"code"`
-	Mods  []string `json:"mods"`
-	Dark  bool    `json:"dark"`
-	W     float32 `json:"w"`
-	H     float32 `json:"h"`
+	Kind string   `json:"kind"`
+	X    float32  `json:"x"`
+	Y    float32  `json:"y"`
+	DX   float32  `json:"dx"`
+	DY   float32  `json:"dy"`
+	Text string   `json:"text"`
+	Key  string   `json:"key"`
+	Code string   `json:"code"`
+	Mods []string `json:"mods"`
+	Dark bool     `json:"dark"`
+	W    float32  `json:"w"`
+	H    float32  `json:"h"`
 }
 
 // keyFor maps a browser KeyboardEvent to ui.Key. Printable characters go
@@ -259,7 +261,52 @@ var namedKeys = map[string]ui.Key{
 	"BracketLeft": ui.KeyBracketLeft, "BracketRight": ui.KeyBracketRight,
 	"Backslash": ui.KeyBackslash, "Backquote": ui.KeyBackquote,
 	"ContextMenu": ui.KeyContextMenu,
-	" ": ui.KeySpace, "Spacebar": ui.KeySpace,
+	" ":           ui.KeySpace, "Spacebar": ui.KeySpace,
+}
+
+// previewKeyFor maps a printable key name to its mygo key constant by
+// layout order (KeyA=50, Key0=40), never by the byte's ASCII value.
+func previewKeyFor(name string) (ui.Key, bool) {
+	if k, ok := namedKeys[name]; ok {
+		return k, true
+	}
+	if len(name) != 1 {
+		return 0, false
+	}
+	c := name[0]
+	switch {
+	case c >= 'a' && c <= 'z':
+		return ui.KeyA + ui.Key(c-'a'), true
+	case c >= 'A' && c <= 'Z':
+		return ui.KeyA + ui.Key(c-'A'), true
+	case c >= '0' && c <= '9':
+		return ui.Key0 + ui.Key(c-'0'), true
+	}
+	switch c {
+	case '-':
+		return ui.KeyMinus, true
+	case '=':
+		return ui.KeyEqual, true
+	case ',':
+		return ui.KeyComma, true
+	case '.':
+		return ui.KeyPeriod, true
+	case '/':
+		return ui.KeySlash, true
+	case ';':
+		return ui.KeySemicolon, true
+	case '\'':
+		return ui.KeyQuote, true
+	case '[':
+		return ui.KeyBracketLeft, true
+	case ']':
+		return ui.KeyBracketRight, true
+	case '\\':
+		return ui.KeyBackslash, true
+	case '`':
+		return ui.KeyBackquote, true
+	}
+	return 0, false
 }
 
 func modsOf(in input) ui.Modifiers {
@@ -289,7 +336,11 @@ func main() {
 
 	http.HandleFunc("/", func(rw http.ResponseWriter, r *http.Request) {
 		rw.Header().Set("Content-Type", "text/html; charset=utf-8")
-		rw.Write([]byte(page))
+		body := strings.NewReplacer(
+			"{{W}}", strconv.FormatFloat(*w, 'f', -1, 64),
+			"{{H}}", strconv.FormatFloat(*h, 'f', -1, 64),
+		).Replace(page)
+		rw.Write([]byte(body))
 	})
 
 	http.HandleFunc("/frame.png", func(rw http.ResponseWriter, r *http.Request) {
@@ -340,13 +391,15 @@ func main() {
 		case "keydown":
 			k, ok := namedKeys[in.Key]
 			if !ok {
-				// printable keys with modifiers (Ctrl+A…) map by letter
-				if len(in.Key) == 1 && (modsOf(in)&(ui.Ctrl|ui.Alt|ui.Super)) != 0 {
-					k = ui.Key(in.Key[0]) // letters/digits share layout order below 'Space'
-				} else if len(in.Key) == 1 {
-					d = hp.do(func() { hp.tt.Type(in.Key) })
-					break
-				} else {
+				if len(in.Key) == 1 {
+					if modsOf(in) != 0 {
+						k, ok = previewKeyFor(in.Key)
+					} else {
+						d = hp.do(func() { hp.tt.Type(in.Key) })
+						break
+					}
+				}
+				if !ok {
 					rw.Header().Set("Content-Type", "application/json")
 					json.NewEncoder(rw).Encode(map[string]any{"eventMs": 0, "ignored": true})
 					return
@@ -355,7 +408,7 @@ func main() {
 			km := modsOf(in)
 			d = hp.do(func() { hp.tt.KeyPress(km, k) })
 		case "keyup":
-			k, ok := namedKeys[in.Key]
+			k, ok := previewKeyFor(in.Key)
 			if !ok {
 				rw.Header().Set("Content-Type", "application/json")
 				json.NewEncoder(rw).Encode(map[string]any{"eventMs": 0, "ignored": true})
@@ -418,25 +471,53 @@ kbd{background:#23232a;border:1px solid #34343d;border-bottom-width:2px;border-r
 <footer><span>click / drag / scroll inside the frame</span><span>keyboard goes to the focused control</span><span>rendered by ui.Tester on the CPU</span></footer>
 <script>
 const shot=document.getElementById('shot'), meta=document.getElementById('meta');
-let scale=2, dark=false, w=900, h=620, busy=false, down=false;
+let scale=2, dark=false, w={{W}}, h={{H}}, down=false;
+let drawing=false, drawAgain=false, inputQueue=[], sending=false;
 async function refresh(t0){
-  const r=await fetch('/frame.png?'+Date.now(),{cache:'no-store'});
-  const blob=await r.blob();
-  const url=URL.createObjectURL(blob);
-  const old=shot.src; shot.src=url;
-  shot.onload=()=>{ if(old.startsWith('blob:')) URL.revokeObjectURL(old);
-    const raster=r.headers.get('X-Raster-Ms'), enc=r.headers.get('X-Encode-Ms');
-    shot.style.cursor=r.headers.get('X-Cursor')||'default';
-    const end=performance.now();
-    meta.textContent='frame '+(end-t0).toFixed(0)+'ms · raster '+raster+'ms · png '+enc+'ms';
-    shot.style.width=w+'px'; shot.style.height=h+'px';
-    busy=false; };
+  try {
+    const r=await fetch('/frame.png?'+Date.now(),{cache:'no-store'});
+    if (!r.ok) throw new Error('backend '+r.status);
+    const blob=await r.blob();
+    const url=URL.createObjectURL(blob);
+    const old=shot.src; shot.src=url;
+    shot.onload=()=>{ if(old.startsWith('blob:')) URL.revokeObjectURL(old);
+      const raster=r.headers.get('X-Raster-Ms'), enc=r.headers.get('X-Encode-Ms');
+      shot.style.cursor=r.headers.get('X-Cursor')||'default';
+      const end=performance.now();
+      meta.textContent='frame '+(end-t0).toFixed(0)+'ms · raster '+raster+'ms · png '+enc+'ms';
+      shot.style.width=w+'px'; shot.style.height=h+'px';
+      drawing=false; if (drawAgain) { drawAgain=false; draw(); } };
+  } catch (e) {
+    drawing=false; if (drawAgain) { drawAgain=false; draw(); }
+  }
 }
-function draw(){ const t0=performance.now(); refresh(t0); }
-async function send(body){
-  if(busy) return; busy=true;
-  await fetch('/api/input',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
-  draw();
+function draw(){
+  if (drawing) { drawAgain=true; return; }
+  drawing=true;
+  const t0=performance.now(); refresh(t0);
+}
+function send(body){
+  // Inputs are delivered in order even while the previous frame is loading;
+  // dropping the release half of a click left controls stuck or dead.
+  if (body && body.kind==='move') {
+    for (let i=inputQueue.length-1;i>=0;i--) if (inputQueue[i].kind==='move') inputQueue.splice(i,1);
+  }
+  inputQueue.push(body);
+  drainInput();
+}
+function drainInput(){
+  if (sending) return;
+  sending=true;
+  (async function(){
+    while (inputQueue.length) {
+      const body=inputQueue.shift();
+      try {
+        await fetch('/api/input',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+      } catch (e) { /* keep draining releases after a transient failure */ }
+    }
+    sending=false;
+    draw();
+  })();
 }
 function pos(e){ const r=shot.getBoundingClientRect();
   return {x:(e.clientX-r.left)/r.width*w, y:(e.clientY-r.top)/r.height*h}; }
@@ -446,8 +527,7 @@ shot.addEventListener('mousedown',e=>{ down=true; const p=pos(e);
   send({kind:'pressedown',x:p.x,y:p.y,mods:modsof(e)}); });
 window.addEventListener('mouseup',e=>{ if(!down) return; down=false; const p=pos(e);
   send({kind:'pressup',x:p.x,y:p.y}); });
-shot.addEventListener('click',e=>{ const p=pos(e);
-  send({kind:'click',x:p.x,y:p.y}); });
+// press+release already activates the control once; no synthetic click.
 shot.addEventListener('mousemove',e=>{ /* hover is cheap but noisy: send at most every 60ms */
   const now=Date.now(); if(now-lastMove<60) return; lastMove=now;
   const p=pos(e);

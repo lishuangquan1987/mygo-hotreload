@@ -23,20 +23,28 @@ type StateLoader interface {
 
 // restoreState hands the last dump to the app, then removes it: a state file
 // belongs to the rebuild that follows it, not to the next cold start.
-func restoreState(o Options) {
+func restoreState(o Options) bool {
 	if o.StateFile == "" {
-		return
+		return false
 	}
 	loader, ok := o.App.(StateLoader)
 	if !ok {
-		return
+		// Without a loader the dump can never be consumed. Remove a stale
+		// file so a later build that adds LoadState cannot resurrect a
+		// snapshot from an unrelated old run.
+		_ = os.Remove(o.StateFile)
+		return false
 	}
 	b, err := os.ReadFile(o.StateFile)
 	if err != nil {
-		return
+		_ = os.Remove(o.StateFile)
+		return false
 	}
 	os.Remove(o.StateFile)
 	if err := loader.LoadState(b); err != nil {
 		log.Printf("state restore: %v", err)
 	}
+	// The file was ours and consumed: even if LoadState reported an error,
+	// replaying navigation clicks on top could apply a stateful action twice.
+	return true
 }

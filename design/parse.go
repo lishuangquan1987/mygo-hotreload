@@ -9,10 +9,13 @@ package design
 import (
 	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/parser"
 	"go/token"
+	"math"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -38,28 +41,28 @@ type Node struct {
 	Style    *Style  `json:"style,omitempty"`
 	Children []*Node `json:"children,omitempty"`
 	// Slider/Segmented extras. (Max has no json tag: structtag vet)
-	Min float64  `json:"min,omitempty"`
-	Max float64
+	Min   float64 `json:"min,omitempty"`
+	Max   float64
 	Items []string `json:"items,omitempty"`
 }
 
 // Style holds the resolved style attributes of a node. Zero values are
 // omitted at render time.
 type Style struct {
-	W, H       float32
-	WFill, HFill bool
-	PadT, PadR, PadB, PadL float32
-	PadSet     bool
-	Gap        float32
-	Align      string
-	Justify    string
-	Bg, TextColor string
-	FontSize   float32
-	Weight     string
-	Radius     float32
+	W, H                               float32
+	WFill, HFill                       bool
+	PadT, PadR, PadB, PadL             float32
+	PadSet                             bool
+	Gap                                float32
+	Align                              string
+	Justify                            string
+	Bg, TextColor                      string
+	FontSize                           float32
+	Weight                             string
+	Radius                             float32
 	BorderT, BorderR, BorderB, BorderL float32
-	BorderSet  bool
-	BorderC    string
+	BorderSet                          bool
+	BorderC                            string
 }
 
 // Result of interpreting a view function.
@@ -72,18 +75,18 @@ type Result struct {
 // parse state ---------------------------------------------------------------
 
 type value struct {
-	kind string // "num","str","bool","fill","color","attr","attrs","elem","list","fn","structv","unknown","align","justify","weight","pkg"
-	num  float64
-	str  string
-	bl   bool
-	node *Node        // elem
-	list []value      // list
-	attrs []attr      // attrs / attr
-	fn   *ast.FuncDecl // package-local fn decl
-	clo  *ast.FuncLit  // closure
+	kind   string // "num","str","bool","fill","color","attr","attrs","elem","list","fn","structv","unknown","align","justify","weight","pkg"
+	num    float64
+	str    string
+	bl     bool
+	node   *Node         // elem
+	list   []value       // list
+	attrs  []attr        // attrs / attr
+	fn     *ast.FuncDecl // package-local fn decl
+	clo    *ast.FuncLit  // closure
 	cloEnv *scope
 	fields map[string]value // structv
-	pkg  string
+	pkg    string
 }
 
 type attr struct {
@@ -104,6 +107,9 @@ type interp struct {
 	root    []*Node
 	diags   []string
 	depth   int
+	// uiNames/styleNames include import aliases (u ".../ui", st ".../style").
+	uiNames    map[string]bool
+	styleNames map[string]bool
 }
 
 const maxDepth = 64
@@ -120,10 +126,12 @@ func Parse(pkgDir, viewName string, theme map[string]any) (*Result, error) {
 		return nil, err
 	}
 	it := &interp{
-		fset:    fset,
-		funcs:   map[string]*ast.FuncDecl{},
-		globals: map[string]value{},
-		theme:   theme,
+		fset:       fset,
+		funcs:      map[string]*ast.FuncDecl{},
+		globals:    map[string]value{},
+		theme:      theme,
+		uiNames:    map[string]bool{"ui": true},
+		styleNames: map[string]bool{"s": true, "style": true},
 	}
 	// collect decls across the package (any single package in the dir)
 	var viewFn *ast.FuncDecl
@@ -139,6 +147,31 @@ func Parse(pkgDir, viewName string, theme map[string]any) (*Result, error) {
 	for _, pname := range names {
 		files := pkgs[pname]
 		for _, f := range files.Files {
+			for _, imp := range f.Imports {
+				path, err := strconv.Unquote(imp.Path.Value)
+				if err != nil {
+					continue
+				}
+				name := ""
+				if imp.Name != nil {
+					name = imp.Name.Name
+					if name == "_" || name == "." {
+						continue
+					}
+				}
+				switch path {
+				case "github.com/egoist/mygo/ui":
+					if name == "" {
+						name = "ui"
+					}
+					it.uiNames[name] = true
+				case "github.com/egoist/mygo/style":
+					if name == "" {
+						name = "style"
+					}
+					it.styleNames[name] = true
+				}
+			}
 			for _, d := range f.Decls {
 				switch decl := d.(type) {
 				case *ast.FuncDecl:
@@ -149,13 +182,13 @@ func Parse(pkgDir, viewName string, theme map[string]any) (*Result, error) {
 					if decl.Type.Params != nil {
 						params = decl.Type.Params
 					}
-					noParams := decl.Recv == nil && decl.Name.IsExported() &&
+					noParams := decl.Recv == nil && decl.Name.IsExported() && decl.Body != nil &&
 						(params == nil || params.List == nil)
 					if noParams {
 						if decl.Name.Name == viewName {
 							viewFn = decl
 						} else if viewName == "" && params != nil && params.List == nil &&
-							decl.Type.Results == nil && buildsUI(decl) {
+							decl.Type.Results == nil && buildsUI(decl, it.uiNames) {
 							candidates = append(candidates, decl)
 						}
 					}
@@ -206,12 +239,13 @@ func funcNames(m map[string]*ast.FuncDecl) []string {
 	return out
 }
 
-// buildsUI heuristically reports whether the function body constructs ui.*.
-func buildsUI(fn *ast.FuncDecl) bool {
+// buildsUI heuristically reports whether the function body constructs ui.*
+// (including via the file's import alias).
+func buildsUI(fn *ast.FuncDecl, uiNames map[string]bool) bool {
 	found := false
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		if sel, ok := n.(*ast.SelectorExpr); ok {
-			if x, ok := sel.X.(*ast.Ident); ok && x.Name == "ui" {
+			if x, ok := sel.X.(*ast.Ident); ok && uiNames[x.Name] {
 				found = true
 				return false
 			}
@@ -219,6 +253,20 @@ func buildsUI(fn *ast.FuncDecl) bool {
 		return true
 	})
 	return found
+}
+
+func (it *interp) isUIName(name string) bool {
+	if len(it.uiNames) == 0 {
+		return name == "ui"
+	}
+	return it.uiNames[name]
+}
+
+func (it *interp) isStyleName(name string) bool {
+	if len(it.styleNames) == 0 {
+		return name == "s" || name == "style"
+	}
+	return it.styleNames[name]
 }
 
 // injectTheme re-resolves globals whose value is a struct composite against
@@ -254,12 +302,12 @@ func (it *interp) injectTheme() {
 
 // container helpers ---------------------------------------------------------
 
-func (it *interp) push(n *Node)  { it.stack = append(it.stack, n) }
-func (it *interp) pop()          { it.stack = it.stack[:len(it.stack)-1] }
+func (it *interp) push(n *Node) { it.stack = append(it.stack, n) }
+func (it *interp) pop()         { it.stack = it.stack[:len(it.stack)-1] }
 
 // globalScope wraps the package-level globals as an env scope.
 func (it *interp) globalScope() *scope { return &scope{vars: it.globals} }
-func (it *interp) cur() *Node    { return it.stack[len(it.stack)-1] }
+func (it *interp) cur() *Node          { return it.stack[len(it.stack)-1] }
 func (it *interp) add(n *Node) {
 	if len(it.stack) == 0 {
 		it.root = append(it.root, n)
@@ -282,6 +330,10 @@ func (it *interp) evalBody(env *scope, body *ast.BlockStmt) {
 	if it.depth > maxDepth {
 		it.depth--
 		it.diag("recursion depth limit")
+		return
+	}
+	if body == nil {
+		it.depth--
 		return
 	}
 	for _, stmt := range body.List {
@@ -371,8 +423,8 @@ func (it *interp) stmt(env *scope, st ast.Stmt) {
 		}
 	case *ast.ForStmt:
 		// bounded counting loops only: for i := 0; i < N; i++
-		n := it.boundedFor(s, env)
-		if n <= 0 {
+		start, step, n, ok := it.boundedFor(s, env)
+		if !ok || n <= 0 {
 			return
 		}
 		for i := 0; i < n; i++ {
@@ -382,7 +434,7 @@ func (it *interp) stmt(env *scope, st ast.Stmt) {
 			}
 			if id, ok := s.Init.(*ast.AssignStmt); ok && len(id.Lhs) == 1 {
 				if id0, ok := id.Lhs[0].(*ast.Ident); ok {
-					sub.vars[id0.Name] = value{kind: "num", num: float64(i)}
+					sub.vars[id0.Name] = value{kind: "num", num: start + float64(i)*step}
 				}
 			}
 			it.evalBody(sub, s.Body)
@@ -395,37 +447,73 @@ func (it *interp) stmt(env *scope, st ast.Stmt) {
 	}
 }
 
-// boundedFor reports the iteration count of `for i := a; i < b; i++` when
-// both bounds are known numbers; -1 otherwise.
-func (it *interp) boundedFor(s *ast.ForStmt, env *scope) int {
+// boundedFor evaluates a constant counting loop in the form
+// `for i := a; i < b (or <= b); i++/i += N`. It returns the start and step too
+// so the loop variable has its real value (2,3,4 — not 0,1,2).
+func (it *interp) boundedFor(s *ast.ForStmt, env *scope) (start, step float64, n int, ok bool) {
 	if s.Init == nil || s.Cond == nil || s.Post == nil {
-		return -1
+		return 0, 0, 0, false
 	}
 	init, ok := s.Init.(*ast.AssignStmt)
-	if !ok || len(init.Rhs) != 1 {
-		return -1
+	if !ok || (init.Tok != token.DEFINE && init.Tok != token.ASSIGN) || len(init.Lhs) != 1 || len(init.Rhs) != 1 {
+		return 0, 0, 0, false
+	}
+	loopName := ""
+	if id, isID := init.Lhs[0].(*ast.Ident); isID {
+		loopName = id.Name
+	}
+	if loopName == "" || loopName == "_" {
+		return 0, 0, 0, false
 	}
 	a := it.eval(env, init.Rhs[0])
 	if a.kind != "num" {
-		return -1
+		return 0, 0, 0, false
 	}
 	bin, ok := s.Cond.(*ast.BinaryExpr)
-	if !ok || bin.Op != token.LSS {
-		return -1
+	if !ok || (bin.Op != token.LSS && bin.Op != token.LEQ) {
+		return 0, 0, 0, false
+	}
+	if id, isID := bin.X.(*ast.Ident); !isID || id.Name != loopName {
+		return 0, 0, 0, false
 	}
 	b := it.eval(env, bin.Y)
 	if b.kind != "num" {
-		return -1
+		return 0, 0, 0, false
 	}
-	inc, ok := s.Post.(*ast.IncDecStmt)
-	if !ok || inc.Tok != token.INC {
-		return -1
+	step = 1
+	switch post := s.Post.(type) {
+	case *ast.IncDecStmt:
+		if post.Tok != token.INC {
+			return 0, 0, 0, false
+		}
+		if id, isID := post.X.(*ast.Ident); !isID || id.Name != loopName {
+			return 0, 0, 0, false
+		}
+	case *ast.AssignStmt:
+		if post.Tok != token.ADD_ASSIGN || len(post.Lhs) != 1 || len(post.Rhs) != 1 {
+			return 0, 0, 0, false
+		}
+		if id, isID := post.Lhs[0].(*ast.Ident); !isID || id.Name != loopName {
+			return 0, 0, 0, false
+		}
+		sv := it.eval(env, post.Rhs[0])
+		if sv.kind != "num" || sv.num <= 0 {
+			return 0, 0, 0, false
+		}
+		step = sv.num
+	default:
+		return 0, 0, 0, false
 	}
-	n := int(b.num - a.num)
+	diff := b.num - a.num
+	if bin.Op == token.LSS {
+		n = int(math.Ceil(diff/step - 1e-12))
+	} else {
+		n = int(math.Floor(diff/step+1e-12)) + 1
+	}
 	if n < 0 || n > 500 {
-		return -1
+		return 0, 0, 0, false
 	}
-	return n
+	return a.num, step, n, true
 }
 
 // eval ----------------------------------------------------------------------
@@ -436,7 +524,9 @@ func (it *interp) eval(env *scope, e ast.Expr) value {
 		switch x.Kind {
 		case token.STRING:
 			return value{kind: "str", str: unquote(x.Value)}
-		case token.INT, token.FLOAT:
+		case token.INT:
+			return value{kind: "num", num: intLiteral(x.Value)}
+		case token.FLOAT:
 			return value{kind: "num", num: num(x.Value)}
 		}
 		return value{kind: "unknown"}
@@ -545,7 +635,7 @@ func (it *interp) selector(env *scope, x *ast.SelectorExpr) value {
 	// style package constants and constructors are handled at call time;
 	// here: identifiers base values
 	if id, ok := x.X.(*ast.Ident); ok {
-		if id.Name == "s" || id.Name == "style" {
+		if it.isStyleName(id.Name) {
 			switch x.Sel.Name {
 			case "Fill":
 				return value{kind: "fill"}
@@ -559,7 +649,7 @@ func (it *interp) selector(env *scope, x *ast.SelectorExpr) value {
 			// function selectors become attr markers, consumed by call
 			return value{kind: "pkg", pkg: "s", str: x.Sel.Name}
 		}
-		if id.Name == "ui" {
+		if it.isUIName(id.Name) {
 			return value{kind: "pkg", pkg: "ui", str: x.Sel.Name}
 		}
 	}
@@ -595,10 +685,10 @@ func (it *interp) composite(env *scope, x *ast.CompositeLit) value {
 func (it *interp) call(env *scope, x *ast.CallExpr) value {
 	// ui.* constructors
 	if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
-		if id, ok := sel.X.(*ast.Ident); ok && id.Name == "ui" {
+		if id, ok := sel.X.(*ast.Ident); ok && it.isUIName(id.Name) {
 			return it.uiCall(env, sel.Sel.Name, x)
 		}
-		if id, ok := sel.X.(*ast.Ident); ok && (id.Name == "s" || id.Name == "style") {
+		if id, ok := sel.X.(*ast.Ident); ok && it.isStyleName(id.Name) {
 			return it.styleCall(sel.Sel.Name, x, env)
 		}
 		// method on a receiver value
@@ -619,13 +709,18 @@ func (it *interp) call(env *scope, x *ast.CallExpr) value {
 				sub.vars[k] = v
 			}
 			if fn.Type.Params != nil {
-				for i, pf := range fn.Type.Params.List {
-					v := value{kind: "unknown"}
-					if i < len(x.Args) {
-						v = it.eval(env, x.Args[i])
-					}
+				i := 0
+				for _, pf := range fn.Type.Params.List {
 					for _, pn := range pf.Names {
+						v := value{kind: "unknown"}
+						if i < len(x.Args) {
+							v = it.eval(env, x.Args[i])
+						}
 						sub.vars[pn.Name] = v
+						i++
+					}
+					if len(pf.Names) == 0 {
+						i++ // unnamed parameter still consumes one argument
 					}
 				}
 			}
@@ -1025,82 +1120,40 @@ func sprintFormat(format string, args []value) string {
 }
 
 func unquote(s string) string {
-	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		if u, err := strconvUnquote(s); err == nil {
-			return u
-		}
+	if u, err := strconv.Unquote(s); err == nil {
+		return u
 	}
 	return s
 }
 
 func strconvUnquote(s string) (string, error) {
-	return parseString(s)
+	return strconv.Unquote(s)
 }
 
 func num(s string) float64 {
-	var f float64
-	neg := false
-	i := 0
-	if i < len(s) && (s[i] == '-' || s[i] == '+') {
-		neg = s[i] == '-'
-		i++
-	}
-	for ; i < len(s) && (s[i] >= '0' && s[i] <= '9' || s[i] == '.' || s[i] == 'e' || s[i] == 'E'); i++ {
-	}
-	f = parseNum(s[:i])
-	if neg {
-		f = -f
+	f, err := strconv.ParseFloat(strings.ReplaceAll(s, "_", ""), 64)
+	if err != nil {
+		return 0
 	}
 	return f
+}
+
+// intLiteral parses Go integer syntax (0b/0o/0x, leading-zero octal, and
+// digit separators) with the real Go rules. ParseFloat would silently read
+// 010 as ten and 0x10 as zero.
+func intLiteral(s string) float64 {
+	if v := constant.MakeFromLiteral(s, token.INT, 0); v.Kind() == constant.Int {
+		if f, err := strconv.ParseFloat(v.ExactString(), 64); err == nil {
+			return f
+		}
+	}
+	return num(s)
 }
 
 func parseNum(s string) float64 {
-	var f float64
-	var exp float64
-	dot := false
-	frac := 0.1
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		switch {
-		case ch == '.':
-			dot = true
-		case ch == 'e' || ch == 'E':
-			// exponent not handled beyond base; fine for design literals
-		case ch >= '0' && ch <= '9':
-			if dot {
-				f += float64(ch-'0') * frac
-				frac /= 10
-			} else {
-				f = f*10 + float64(ch-'0')
-			}
-		}
-	}
-	_ = exp
-	return f
+	return num(s)
 }
 
 func parseString(s string) (string, error) {
-	// unescape common Go string escapes
-	var b strings.Builder
-	for i := 1; i < len(s)-1; i++ {
-		ch := s[i]
-		if ch == '\\' && i+1 < len(s)-1 {
-			i++
-			switch s[i] {
-			case 'n':
-				b.WriteByte('\n')
-			case 't':
-				b.WriteByte('\t')
-			case '"':
-				b.WriteByte('"')
-			case '\\':
-				b.WriteByte('\\')
-			default:
-				b.WriteByte(s[i])
-			}
-			continue
-		}
-		b.WriteByte(ch)
-	}
-	return b.String(), nil
+	return strconv.Unquote(s)
 }

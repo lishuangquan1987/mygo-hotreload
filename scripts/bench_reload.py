@@ -17,14 +17,17 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TOOL = ROOT / ".bin" / "mygo-preview.exe"
-PROJECT = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT.parent / "mygo-antdesign"
+TOOL = ROOT / ".bin" / ("mygo-preview.exe" if os.name == "nt" else "mygo-preview")
+SOURCE = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT.parent / "mygo-antdesign"
+PROJECT = Path(tempfile.gettempdir()) / "mygo-bench-reload-verify"
 KIND = sys.argv[2] if len(sys.argv) > 2 else "both"
 DEMO = PROJECT / "samples" / "button" / "demo.go"
+SOURCE_DEMO = SOURCE / "samples" / "button" / "demo.go"
 SESSION = PROJECT / ".mygopreview" / "session.json"
 LOG = ROOT / ".tmp" / "bench.log"
 MARKERS = ("设计值已热更新", "就地替换", "重建完成", "视图已重建")
@@ -87,8 +90,14 @@ def marker_count(log) -> int:
 def main():
     if not TOOL.exists():
         sys.exit("build the tool first: go build -o .bin/mygo-preview.exe ./cmd/mygo-preview")
-    if not DEMO.exists():
-        sys.exit(f"no sample to edit: {DEMO}")
+    if not SOURCE_DEMO.exists():
+        sys.exit(f"no sample to edit: {SOURCE_DEMO}")
+    # Edit a private copy, never the user's real Gallery project. A killed
+    # benchmark can otherwise leave probe declarations or temporary string
+    # changes in their working tree.
+    if PROJECT.exists():
+        shutil.rmtree(PROJECT, ignore_errors=True)
+    shutil.copytree(SOURCE, PROJECT, ignore=shutil.ignore_patterns(".mygopreview", ".git", "node_modules"))
     LOG.parent.mkdir(exist_ok=True)
     LOG.write_text("", encoding="utf-8")
     SESSION.unlink(missing_ok=True)
@@ -128,7 +137,6 @@ def main():
             wait_marker(LOG, since, 30)
             time.sleep(0.5)
     finally:
-        DEMO.write_bytes(original)
         proc.kill()
         proc.wait(timeout=10)
         time.sleep(0.8)
@@ -142,6 +150,7 @@ def main():
         for pid in (s.get("manager"), s.get("pid")):
             if pid:
                 kill_pid(pid)
+        shutil.rmtree(PROJECT, ignore_errors=True)
 
 
 if __name__ == "__main__":

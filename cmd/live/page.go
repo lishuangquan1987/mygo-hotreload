@@ -6,6 +6,7 @@ package main
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -16,7 +17,12 @@ func (s *server) handlePage(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Write([]byte(strings.ReplaceAll(pageHTML, "{{VIEW}}", s.cfg.view)))
+	html := strings.NewReplacer(
+		"{{VIEW}}", s.cfg.view,
+		"{{W}}", strconv.FormatFloat(s.cfg.width, 'f', -1, 64),
+		"{{H}}", strconv.FormatFloat(s.cfg.height, 'f', -1, 64),
+	).Replace(pageHTML)
+	w.Write([]byte(html))
 }
 
 const pageHTML = `<!doctype html>
@@ -102,7 +108,7 @@ kbd{background:#23232b;border:1px solid #35353f;border-bottom-width:2px;border-r
 
 <div id="err"><div class="head"><span>build failed — last good build still serving</span><span class="x" id="errx">dismiss ✕</span></div><div id="errbody"></div></div>
 
-<main><div class="frame"><img id="shot" alt="preview" width="900" height="620"></div></main>
+<main><div class="frame"><img id="shot" alt="preview"></div></main>
 
 <footer>
   <span class="hint"><kbd>r</kbd> apply build</span>
@@ -126,7 +132,7 @@ var shot=document.getElementById('shot'), pill=document.getElementById('pill'),
     mtheme=document.getElementById('mtheme'), mframe=document.getElementById('mframe'),
     conn=document.getElementById('conn');
 
-var W=900, H=620, scale=1, dark=false, busy=false, state='boot', pending=false;
+var W={{W}}, H={{H}}, scale=1, dark=false, state='boot', pending=false;
 var escArmed=false;
 var viewsel=document.getElementById('view'), viewsReady=false;
 
@@ -154,7 +160,10 @@ function setPill(st, d, errText){
   }
 }
 
+var drawing=false, drawAgain=false, inputQueue=[], sending=false;
 function draw(){
+  if (drawing) { drawAgain = true; return; }
+  drawing = true;
   var t0 = performance.now();
   fetch('/frame.png?' + Date.now(), {cache:'no-store'}).then(function(r){
     if (!r.ok) throw new Error('no backend');
@@ -170,10 +179,14 @@ function draw(){
       shot.style.height = H + 'px';
       mframe.textContent = fmt(performance.now() - t0);
       shot.classList.remove('stale');
-      busy = false;
+      drawing = false;
+      if (drawAgain) { drawAgain = false; draw(); }
     };
     shot.src = url;
-  }).catch(function(){ busy = false; });
+  }).catch(function(){
+    drawing = false;
+    if (drawAgain) { drawAgain = false; draw(); }
+  });
 }
 
 function post(path, body){
@@ -183,9 +196,30 @@ function post(path, body){
 function apply(){ post('/api/apply'); }
 
 function send(body){
-  if (busy) return;
-  busy = true;
-  post('/api/input', body).then(draw).catch(function(){ busy=false; });
+  // Never drop a release/keyup because a previous frame is still loading:
+  // input is strictly ordered, frames are coalesced separately by draw().
+  if (body && body.kind === 'move') {
+    for (var i = inputQueue.length - 1; i >= 0; i--) {
+      if (inputQueue[i].kind === 'move') inputQueue.splice(i, 1);
+    }
+  }
+  inputQueue.push(body);
+  drainInput();
+}
+function drainInput(){
+  if (sending) return;
+  sending = true;
+  (async function(){
+    while (inputQueue.length) {
+      var body = inputQueue.shift();
+      try {
+        var r = await post('/api/input', body);
+        if (r && r.ok) await r.text();
+      } catch (e) { /* keep draining: one failed request must not wedge releases */ }
+    }
+    sending = false;
+    draw();
+  })();
 }
 function pos(e){
   var r = shot.getBoundingClientRect();
@@ -200,8 +234,8 @@ shot.addEventListener('mousedown', function(e){ var p=pos(e);
   send({kind:'pressedown',x:p.x,y:p.y,mods:modsof(e)}); });
 window.addEventListener('mouseup', function(e){ var p=pos(e);
   send({kind:'pressup',x:p.x,y:p.y}); });
-shot.addEventListener('click', function(e){ var p=pos(e);
-  send({kind:'click',x:p.x,y:p.y}); });
+// One physical click is press+release; a synthetic 'click' here would make
+// Tester activate the control twice.
 var lastMove=0;
 shot.addEventListener('mousemove', function(e){
   var now=Date.now(); if(now-lastMove<50) return; lastMove=now;

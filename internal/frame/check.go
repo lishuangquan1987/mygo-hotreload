@@ -89,6 +89,11 @@ type realPage struct {
 func (a *analyzer) buildRunner(entries []*viewFunc) string {
 	var imports strings.Builder
 	var body strings.Builder
+	uiPath := a.uiPath
+	if uiPath == "" {
+		uiPath = "github.com/egoist/mygo/ui"
+	}
+	imports.WriteString(fmt.Sprintf("\tui %q\n", uiPath))
 	for i, v := range entries {
 		alias := fmt.Sprintf("pkg%d", i)
 		imports.WriteString(fmt.Sprintf("\t%s %q\n", alias, v.pkg.PkgPath))
@@ -113,7 +118,6 @@ import (
 	"runtime"
 	"sort"
 
-	"github.com/egoist/mygo/ui"
 %s)
 
 type page struct {
@@ -290,11 +294,12 @@ func (a *analyzer) compare(real []realPage, srcLines map[string]bool) error {
 		WireTotal int
 	}
 	var report []rep
-	wireErrors, matched, realTotal, wireBranch := 0, 0, 0, 0
+	wireErrors, missing, matched, realTotal, wireBranch := 0, 0, 0, 0, 0
 	for _, pg := range real {
 		file := filepath.Join(a.opts.Out, "pages", safeName(pg.Func)+".html")
 		if _, err := os.Stat(file); err != nil {
 			report = append(report, rep{Page: pg.Func, NoPage: true, RealTotal: len(pg.Texts)})
+			missing++
 			continue
 		}
 		wireTexts := htmlTexts(file)
@@ -367,11 +372,14 @@ func (a *analyzer) compare(real []realPage, srcLines map[string]bool) error {
 			fmt.Fprintf(&b, "| ↳ 错误明细 | %s |\n", strings.Join(r.WireOnly, " · "))
 		}
 	}
-	b.WriteString(fmt.Sprintf("\n汇总：页面 %d · 真正的翻译错误 **%d** 条（必须为 0）；「真实缺失」里含已知边界的动态文本。\n", len(report), wireErrors))
+	b.WriteString(fmt.Sprintf("\n汇总：页面 %d · 缺页 **%d** · 真正的翻译错误 **%d** 条（必须为 0）；「真实缺失」里含已知边界的动态文本。\n", len(report), missing, wireErrors))
 	if err := os.WriteFile(filepath.Join(a.opts.Out, "check-report.md"), []byte(b.String()), 0o644); err != nil {
 		return err
 	}
 	fmt.Printf("  校验报告 → %s\n", filepath.Join(a.opts.Out, "check-report.md"))
-	fmt.Printf("  真实文本 %d · 匹配 %d · 真正的翻译错误 %d\n", realTotal, matched, wireErrors)
+	fmt.Printf("  真实文本 %d · 匹配 %d · 缺页 %d · 真正的翻译错误 %d\n", realTotal, matched, missing, wireErrors)
+	if missing > 0 || wireErrors > 0 {
+		return fmt.Errorf("wireframe check failed: %d missing page(s), %d wire-only text(s)", missing, wireErrors)
+	}
 	return nil
 }

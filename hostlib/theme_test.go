@@ -113,6 +113,7 @@ func (f *fakeTester) Release(x, y float32)                   {}
 func (f *fakeTester) Move(x, y float32)                      {}
 func (f *fakeTester) Scroll(x, y, dx, dy float32)            {}
 func (f *fakeTester) Type(text string)                       {}
+func (f *fakeTester) Compose(text string, caret int)         {}
 func (f *fakeTester) KeyDown(mods []string, key string) bool { return true }
 func (f *fakeTester) KeyUp(key string) bool                  { return true }
 func (f *fakeTester) SetDark(dark bool)                      {}
@@ -134,6 +135,27 @@ func (f *fakeTester) ClickLabel(text string) error {
 func (f *fakeTester) Texts() []string       { return f.labels }
 func (f *fakeTester) TextInputActive() bool { return f.textInput }
 func (f *fakeTester) Dirty() bool           { return f.dirty }
+
+// A replayed step must stay in the log: the next rebuild fetches that log,
+// and without it a second rebuild in a row landed on the home page.
+func TestReplayNavKeepsStepsForTheNextRebuild(t *testing.T) {
+	hp := &host{w: 400, h: 300, scale: 1}
+	tt := &fakeTester{
+		labels:      []string{"Settings"},
+		rects:       map[string]rect{"Settings": {X: 10, Y: 20, W: 80, H: 24}},
+		rejectLabel: 1, // one direct click misses, one takes the fallback path
+	}
+	hp.tt = tt
+	hp.mu.Lock()
+	n := hp.replayNav([]string{"Settings", "Settings"})
+	hp.mu.Unlock()
+	if n != 2 {
+		t.Fatalf("applied = %d, want 2", n)
+	}
+	if len(hp.navLog) != 2 || hp.navLog[0] != "Settings" || hp.navLog[1] != "Settings" {
+		t.Fatalf("replayed steps were not kept for the next rebuild: %v", hp.navLog)
+	}
+}
 
 // Replay navigation holds the host lock and used to reach clickText, which
 // re-locks the same non-reentrant mutex: a label the driver cannot click

@@ -33,8 +33,10 @@ type driver struct {
 	// held is what HoldModifiers currently holds: the click's modifiers must
 	// survive the whole press (a physical ctrl+click holds Ctrl through down
 	// and up) and go up with it, never sticking to later events.
-	tt   *ui.Tester
-	held ui.Modifiers
+	tt     *ui.Tester
+	held   ui.Modifiers
+	v0Down map[ui.Key]bool // keys held through Tester.KeyDown
+	v0Shot map[ui.Key]bool // modified keys whose KeyDown already emitted release
 }
 
 func (d *driver) Image() *image.RGBA { return d.tt.Image() }
@@ -71,14 +73,35 @@ func (d *driver) Move(x, y float32) { d.tt.Move(x, y) }
 
 func (d *driver) Scroll(x, y, dx, dy float32) { d.tt.Scroll(x, y, dx, dy) }
 
-func (d *driver) Type(text string) { d.tt.Type(text) }
+func (d *driver) Type(text string)               { d.tt.Type(text) }
+func (d *driver) Compose(text string, caret int) { d.tt.Compose(text, caret) }
 
 func (d *driver) KeyDown(mods []string, key string) bool {
 	k, ok := keyFor(key)
 	if !ok {
 		return false
 	}
-	d.tt.Key(d.mods(mods), k)
+	// The v0 Tester.KeyDown has no modifier argument. Tester.Key does, but
+	// emits a complete press+release pair: remember that so the matching DOM
+	// keyup does not send a second, unmatched release. Unmodified keys use
+	// the real down/up pair, as holding Enter/arrows expects.
+	if len(mods) > 0 {
+		d.tt.Key(d.mods(mods), k)
+		if d.v0Shot == nil {
+			d.v0Shot = map[ui.Key]bool{}
+		}
+		d.v0Shot[k] = true
+		return true
+	}
+	// A modified KeyDown emitted a complete press+release. If its DOM keyup
+	// was lost (focus change), a later plain keydown must not be swallowed
+	// by that stale "shot" marker.
+	delete(d.v0Shot, k)
+	d.tt.KeyDown(k)
+	if d.v0Down == nil {
+		d.v0Down = map[ui.Key]bool{}
+	}
+	d.v0Down[k] = true
 	return true
 }
 
@@ -87,7 +110,14 @@ func (d *driver) KeyUp(key string) bool {
 	if !ok {
 		return false
 	}
-	d.tt.KeyUp(k)
+	if d.v0Shot[k] {
+		delete(d.v0Shot, k)
+		return true // Tester.Key already released this modified key
+	}
+	if d.v0Down[k] {
+		delete(d.v0Down, k)
+		d.tt.KeyUp(k)
+	}
 	return true
 }
 
@@ -98,6 +128,11 @@ func (d *driver) SetScale(scale float32) { d.tt.SetScale(scale) }
 func (d *driver) TextInputActive() bool {
 	active, _ := d.tt.TextInputActive()
 	return active
+}
+
+func (d *driver) InputMethodAllowed() bool {
+	active, noInputMethod := d.tt.TextInputActive()
+	return active && !noInputMethod
 }
 
 func (d *driver) Find(text string) (rect, bool) {
@@ -155,34 +190,4 @@ func (d *driver) mods(names []string) ui.Modifiers {
 		}
 	}
 	return m
-}
-
-func keyFor(name string) (ui.Key, bool) {
-	if k, ok := namedKeys[name]; ok {
-		return k, true
-	}
-	if len(name) == 1 {
-		return ui.Key(name[0]), true
-	}
-	return 0, false
-}
-
-var namedKeys = map[string]ui.Key{
-	"Enter": ui.KeyEnter, "NumpadEnter": ui.KeyEnter,
-	"Escape": ui.KeyEscape, "Backspace": ui.KeyBackspace,
-	"Tab": ui.KeyTab, "Delete": ui.KeyDelete, "Insert": ui.KeyInsert,
-	"Home": ui.KeyHome, "End": ui.KeyEnd,
-	"PageUp": ui.KeyPageUp, "PageDown": ui.KeyPageDown,
-	"ArrowLeft": ui.KeyLeft, "ArrowRight": ui.KeyRight,
-	"ArrowUp": ui.KeyUp, "ArrowDown": ui.KeyDown,
-	"F1": ui.KeyF1, "F2": ui.KeyF2, "F3": ui.KeyF3, "F4": ui.KeyF4,
-	"F5": ui.KeyF5, "F6": ui.KeyF6, "F7": ui.KeyF7, "F8": ui.KeyF8,
-	"F9": ui.KeyF9, "F10": ui.KeyF10, "F11": ui.KeyF11, "F12": ui.KeyF12,
-	"Minus": ui.KeyMinus, "Equal": ui.KeyEqual,
-	"Comma": ui.KeyComma, "Period": ui.KeyPeriod, "Slash": ui.KeySlash,
-	"Semicolon": ui.KeySemicolon, "Quote": ui.KeyQuote,
-	"BracketLeft": ui.KeyBracketLeft, "BracketRight": ui.KeyBracketRight,
-	"Backslash": ui.KeyBackslash, "Backquote": ui.KeyBackquote,
-	"ContextMenu": ui.KeyContextMenu,
-	" ":           ui.KeySpace, "Spacebar": ui.KeySpace,
 }

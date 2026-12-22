@@ -29,7 +29,7 @@ session_url() {
 
 # alive url -> true when the preview answers. The trailing slash is dropped:
 # "//frame.png" makes Go's mux answer 301, which curl does not follow.
-alive() { local u=${1%/}; [ "$(curl -s -o /dev/null -w '%{http_code}' "$u/frame.png")" = "200" ]; }
+alive() { local u=${1%/}; [ "$(curl -s --max-time 3 --connect-timeout 1 -o /dev/null -w '%{http_code}' "$u/frame.png")" = "200" ]; }
 
 # stop_session dir -> stops a preview of dir, if one is running. Uses the
 # manager pid recorded in session.json (the tool), falling back to the host.
@@ -90,18 +90,24 @@ stop_served() {
 }
 
 frame_id() {
-	curl -s -o /dev/null -D "$SLIB_TMP/h.txt" "$1/frame.raw?since=0"
+	curl -s --max-time 10 -o /dev/null -D "$SLIB_TMP/h.txt" "$1/frame.raw?since=0"
 	tr -d '\r' <"$SLIB_TMP/h.txt" | awk 'tolower($1)=="x-frame:"{print $2}'
 }
-changed() { curl -s -o /dev/null -w '%{http_code}' "$1/frame.raw?since=$2"; }
-frame_bytes() { curl -s "$1/frame.png" | wc -c; }
-texts() { curl -s "$1/api/texts"; }
-stats() { curl -s "$1/api/stats"; }
-press() { curl -s -X POST -H 'content-type: application/json' -d "{\"kind\":\"$2\",\"x\":$3,\"y\":$4}" "$1/api/input" >/dev/null; }
-click_label() { curl -s -G --data-urlencode "text=$2" "$1/api/click"; }
+changed() { curl -s --max-time 10 -o /dev/null -w '%{http_code}' "$1/frame.raw?since=$2"; }
+frame_bytes() { curl -s --max-time 10 "$1/frame.png" | wc -c; }
+texts() { curl -s --max-time 10 "$1/api/texts"; }
+stats() { curl -s --max-time 10 "$1/api/stats"; }
+press() { curl -s --max-time 10 -X POST -H 'content-type: application/json' -d "{\"kind\":\"$2\",\"x\":$3,\"y\":$4}" "$1/api/input" >/dev/null; }
+click_label() {
+  local payload
+  local py=python
+  command -v "$py" >/dev/null 2>&1 || py=python3
+  payload=$("$py" -c 'import json,sys; print(json.dumps({"text": sys.argv[1]}))' "$2")
+  curl -s --max-time 20 -H 'content-type: application/json' --data "$payload" "$1/api/click"
+}
 center() {
 	local r x y w h
-	r=$(curl -s -G --data-urlencode "text=$2" "$1/api/find")
+	r=$(curl -s --max-time 10 -G --data-urlencode "text=$2" "$1/api/find")
 	x=$(printf '%s' "$r" | sed -n 's/.*"x":\([0-9.]*\).*/\1/p')
 	y=$(printf '%s' "$r" | sed -n 's/.*"y":\([0-9.]*\).*/\1/p')
 	w=$(printf '%s' "$r" | sed -n 's/.*"w":\([0-9.]*\).*/\1/p')

@@ -70,7 +70,7 @@ if [ -d "$GALLERY/gallery" ]; then
 	if url=$(serve "$GALLERY" "$LOG"); then
 		echo "   endpoint   $url"
 		id=$(frame_id "$url")
-		curl -s -X POST -H 'content-type: application/json' \
+		curl -s --max-time 10 -X POST -H 'content-type: application/json' \
 			-d '{"kind":"scroll","x":700,"y":400,"dy":400}' "$url/api/input" >/dev/null
 		sleep 0.25
 		[ "$(changed "$url" "$id")" = "200" ]; ok $? "scroll     ok" "content moved"

@@ -26,9 +26,16 @@ import { pathToFileURL } from 'node:url';
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..');
 const project = resolve(process.argv.includes('--project') ? process.argv[process.argv.indexOf('--project') + 1] : join(root, '..', 'mygo-antdesign'));
+// Always regenerate from the current generator: a green run against stale
+// HTML from an older build would not test today's renderer at all.
+const gen = spawnSync('go', ['run', './cmd/mygo-frame', '-project', project], { cwd: root, stdio: 'inherit' });
+if (gen.status !== 0) {
+  console.error('failed to generate the wireframe site from the current source');
+  process.exit(gen.status || 2);
+}
 const pages = join(project, '.mygopreview', 'frame', 'pages');
 if (!existsSync(pages)) {
-  console.error('no wireframe site; run: go run ./cmd/mygo-frame -project ' + project);
+  console.error('no wireframe site after generation: ' + pages);
   process.exit(2);
 }
 
@@ -58,7 +65,13 @@ const browser = spawn(edge, [
   '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
   '--user-data-dir=' + profile, '--remote-debugging-port=' + port, '--allow-file-access-from-files', 'about:blank',
 ], { stdio: 'ignore' });
-const stopAll = () => { try { browser.kill(); } catch {} };
+const stopAll = () => {
+  if (process.platform === 'win32' && browser.pid) {
+    spawnSync('taskkill', ['/F', '/T', '/PID', String(browser.pid)], { stdio: 'ignore' });
+  }
+  try { browser.kill(); } catch {}
+  try { rmSync(profile, { recursive: true, force: true }); } catch {}
+};
 process.on('exit', stopAll);
 
 let wsUrl = '';

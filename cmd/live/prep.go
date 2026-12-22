@@ -321,8 +321,8 @@ func generateWrapper(cfg *config, pkg string, names []string) error {
 // cmd/mygo-preview uses. The vendored copy lives under .mygopreview/hostlib.
 func wireHostlib(cfg *config) error {
 	dst := filepath.Join(cfg.dir, ".mygopreview", "hostlib")
-	if !hostlibVendored(dst) {
-		src := hostlibSourceDir()
+	src := hostlibSourceDir()
+	if !hostlibVendored(dst, src) {
 		if src == "" {
 			return fmt.Errorf("hostlib source not found: set MYGO_PREVIEW_HOME to the mygo-hotreload checkout")
 		}
@@ -389,16 +389,37 @@ func wireHostlib(cfg *config) error {
 	return os.WriteFile(modfile, []byte(text), 0o644)
 }
 
-func hostlibVendored(dst string) bool {
-	if _, err := os.Stat(filepath.Join(dst, "go.mod")); err != nil {
-		return false
-	}
-	for _, f := range []string{"host.go", "page.go"} {
-		if _, err := os.Stat(filepath.Join(dst, f)); err != nil {
+// hostlibVendored reports whether dst holds byte-for-byte copies of the
+// current hostlib source. Checking only three file names left a project on a
+// stale host after the tool or hostlib was upgraded.
+func hostlibVendored(dst, src string) bool {
+	want := "module "
+	if src != "" {
+		files := goFiles(src)
+		if len(files) == 0 {
 			return false
 		}
+		for _, f := range files {
+			a, err := os.ReadFile(f)
+			if err != nil {
+				return false
+			}
+			b, err := os.ReadFile(filepath.Join(dst, filepath.Base(f)))
+			if err != nil || !bytes.Equal(a, b) {
+				return false
+			}
+		}
+		want = "module "
+	} else {
+		for _, f := range []string{"host.go", "page.go", "driver.go"} {
+			if _, err := os.Stat(filepath.Join(dst, f)); err != nil {
+				return false
+			}
+		}
 	}
-	return true
+	mod, err := os.ReadFile(filepath.Join(dst, "go.mod"))
+	return err == nil && strings.HasPrefix(string(mod), want) &&
+		strings.Contains(string(mod), "go 1.27")
 }
 
 func goCmd(dir string, args ...string) (string, error) {

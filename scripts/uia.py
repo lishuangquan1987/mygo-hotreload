@@ -7,6 +7,7 @@ Win32 SendInput / GDI. Importable: `python -c "import sys; sys.path.insert(0,
 Coordinate convention: screen pixels (1920x1080 primary display).
 """
 import ctypes
+import os
 import time
 
 user32 = ctypes.windll.user32
@@ -44,13 +45,14 @@ def shot(path):
     """Screenshot via PowerShell (GDI is unavailable in plain Python without
     extra deps; the Add-Type lives in the caller)."""
     import subprocess
+    safe_path = str(path).replace("'", "''")
     ps = f'''
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
 $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
 $g = [System.Drawing.Graphics]::FromImage($bmp)
 $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
-$bmp.Save('{path}', [System.Drawing.Imaging.ImageFormat]::Png)
+$bmp.Save('{safe_path}', [System.Drawing.Imaging.ImageFormat]::Png)
 $g.Dispose(); $bmp.Dispose()
 '''
     subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=True,
@@ -61,6 +63,11 @@ def keys(text):
     """Send keystrokes via WScript.Shell SendKeys (works from Python)."""
     import subprocess
     esc = text.replace('{', '{{').replace('}', '}}')
-    ps = f'$sh = New-Object -ComObject WScript.Shell; $sh.SendKeys("{esc}")'
+    for ch in '+^%~()[]':
+        esc = esc.replace(ch, '{' + ch + '}')
+    # Pass the text through the environment, not through PowerShell source:
+    # quotes/$/backticks/newlines in user text must never become PowerShell.
+    ps = '$sh = New-Object -ComObject WScript.Shell; $sh.SendKeys($env:MYGO_UIA_TEXT)'
+    env = dict(os.environ, MYGO_UIA_TEXT=esc)
     subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=True,
-                   capture_output=True)
+                   capture_output=True, env=env)

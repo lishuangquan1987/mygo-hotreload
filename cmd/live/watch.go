@@ -128,9 +128,23 @@ func (w *watcher) loop() {
 			if noise(ev.Name) {
 				continue
 			}
-			if ev.Op&fsnotify.Create != 0 {
+			if ev.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
+				// fsnotify drops the watch of a removed/renamed directory;
+				// forget it so a later directory with the same path is re-added.
+				w.mu.Lock()
+				delete(w.roots, ev.Name)
+				w.mu.Unlock()
+			}
+			if ev.Op&(fsnotify.Create|fsnotify.Rename) != 0 {
 				if fi, err := os.Stat(ev.Name); err == nil && fi.IsDir() && !skipDir(filepath.Base(ev.Name)) {
 					w.addTree(ev.Name)
+					// A directory moved/checked out into the tree already
+					// contains .go files; watching it alone does not produce
+					// per-file events for content that was already there.
+					if treeHasGo(ev.Name) {
+						pendGo = true
+						arm()
+					}
 					continue
 				}
 			}
@@ -167,4 +181,27 @@ func (w *watcher) loop() {
 			log.Printf("watch: %v", err)
 		}
 	}
+}
+
+func treeHasGo(root string) bool {
+	found := false
+	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if p != root && skipDir(d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		base := filepath.Base(p)
+		if strings.HasSuffix(base, ".go") && !strings.HasSuffix(base, "_test.go") &&
+			!strings.HasPrefix(base, ".") && !strings.HasPrefix(base, "_") {
+			found = true
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return found
 }

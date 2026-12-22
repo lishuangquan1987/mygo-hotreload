@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"go/ast"
 	"go/token"
+	"go/types"
 	"strconv"
 	"strings"
 )
@@ -107,7 +108,7 @@ func (w *walker) declareLocal(name string, rhs ast.Expr, sc *scope) bool {
 	if !ok || sel.Sel.Name != "Local" {
 		return false
 	}
-	if pkg, _ := sel.X.(*ast.Ident); pkg == nil || pkg.Name != "ui" {
+	if !w.isUIFunc(sel, "Local", sc) {
 		return false
 	}
 	key, _ := w.expr(call.Args[1], sc)
@@ -168,7 +169,7 @@ func (w *walker) expr(e ast.Expr, sc *scope) (js string, ok bool) {
 		// A package-level signal (var clicks = ui.NewSignal(0)): discovered
 		// by discoverSignals, claimed lazily by the view that reads it —
 		// the same lazy-claim rule a struct-field signal follows.
-		if c := w.packageSignalCell(x.Name, sc); c != nil {
+		if c := w.packageSignalCell(x, sc); c != nil {
 			return c.name, true
 		}
 		if v, ok := w.a.staticInit(x); ok {
@@ -208,6 +209,16 @@ func (w *walker) expr(e ast.Expr, sc *scope) (js string, ok bool) {
 			op, ok := binOp(x.Op)
 			if !ok {
 				return "", false // an operator the runtime cannot evaluate
+			}
+			if x.Op == token.QUO {
+				li, lok := w.integerExpr(x.X, sc)
+				ri, rok := w.integerExpr(x.Y, sc)
+				if !lok || !rok {
+					return "", false // unknown Go type: JS division would guess
+				}
+				if li && ri {
+					return "Math.trunc(" + a + " / " + b + ")", true
+				}
 			}
 			return "(" + a + " " + op + " " + b + ")", true
 		}
@@ -288,7 +299,24 @@ func (w *walker) callExpr(c *ast.CallExpr, sc *scope) (string, bool) {
 		}
 	} else if id, ok := c.Fun.(*ast.Ident); ok && id.Name == "len" && len(c.Args) == 1 {
 		if a, ok := w.expr(c.Args[0], sc); ok {
-			return "(" + a + ".length)", true
+			t := w.exprType(c.Args[0], sc)
+			if t == nil {
+				return "", false
+			}
+			switch u := t.Underlying().(type) {
+			case *types.Basic:
+				if u.Info()&types.IsString == 0 {
+					return "", false // scalar has no len in Go
+				}
+				// Go len(string) counts UTF-8 bytes; JS .length counts UTF-16
+				// code units, which differs for Chinese text and emoji.
+				return "new TextEncoder().encode(" + a + ").length", true
+			case *types.Slice, *types.Array:
+				return "(" + a + ".length)", true
+			case *types.Map:
+				return "Object.keys(" + a + ").length", true
+			}
+			return "", false
 		}
 	}
 	// A local function call whose value the static evaluator can resolve.
@@ -475,7 +503,7 @@ func (w *walker) declareSignal(name string, rhs ast.Expr, sc *scope) bool {
 	if !ok || (sel.Sel.Name != "NewSignal" && sel.Sel.Name != "Signal") {
 		return false
 	}
-	if pkg, _ := sel.X.(*ast.Ident); pkg == nil || pkg.Name != "ui" {
+	if !w.isUIFunc(sel, "NewSignal", sc) && !w.isUIFunc(sel, "Signal", sc) {
 		return false
 	}
 	init := "null"
@@ -506,14 +534,78 @@ func (w *walker) initialValue(expr ast.Expr, sc *scope) string {
 // packageSignalCell claims a package-level signal cell lazily: `clicks` is
 // a package var wired to ui.NewSignal by discoverSignals, and a view reading
 // the bare name gets a cell just like a signal variable declared in the view.
-func (w *walker) packageSignalCell(name string, sc *scope) *cell {
+func (w *walker) packageSignalCell(id *ast.Ident, sc *scope) *cell {
 	if sc == nil || sc.state == nil || w.a == nil {
 		return nil
 	}
-	if init, wired := w.a.signals[name]; wired {
+	name := id.Name
+	var init string
+	var wired bool
+	if sc.pkg != nil && sc.pkg.TypesInfo != nil {
+		// Only a reference that type-checking resolves to a package-level var
+		// may claim a cell. A local variable shadowing a same-named package
+		// signal must not read/write the package cell.
+		v, ok := sc.pkg.TypesInfo.Uses[id].(*types.Var)
+		if !ok || v.Pkg() == nil || v.Parent() != v.Pkg().Scope() {
+			return nil
+		}
+		init, wired = w.a.pkgSignals[v.Pkg().Path()+"\x00"+v.Name()]
+	} else {
+		init, wired = w.a.pkgSignals[name]
+		if !wired && w.a.pkgSignals == nil && !strings.Contains(name, ".") {
+			// Syntax-only tests and manually built analyzers predate pkgSignals.
+			init, wired = w.a.signals[name]
+		}
+	}
+	if wired {
 		return sc.state.declareCell(name, name, init)
 	}
 	return nil
+}
+
+// isUIFunc resolves the invoked function through type info, so aliased UI
+// imports (`import u ".../mygo/ui"; u.NewSignal`) work. Syntax-only tests
+// without type data fall back to the conventional ui name.
+func (w *walker) isUIFunc(sel *ast.SelectorExpr, name string, sc *scope) bool {
+	if sel == nil || sel.Sel == nil || sel.Sel.Name != name {
+		return false
+	}
+	if sc != nil && sc.pkg != nil && sc.pkg.TypesInfo != nil {
+		if fn, ok := sc.pkg.TypesInfo.Uses[sel.Sel].(*types.Func); ok {
+			return fn.Pkg() != nil && fn.Pkg().Path() == w.a.uiPath
+		}
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && id.Name == "ui"
+}
+
+func (w *walker) exprType(e ast.Expr, sc *scope) types.Type {
+	if sc == nil || sc.pkg == nil || sc.pkg.TypesInfo == nil || e == nil {
+		return nil
+	}
+	if tv, ok := sc.pkg.TypesInfo.Types[e]; ok {
+		return tv.Type
+	}
+	return sc.pkg.TypesInfo.TypeOf(e)
+}
+
+func (w *walker) underlyingBasic(e ast.Expr, sc *scope) (*types.Basic, bool) {
+	t := w.exprType(e, sc)
+	if t == nil {
+		return nil, false
+	}
+	b, ok := t.Underlying().(*types.Basic)
+	return b, ok
+}
+
+// integerExpr returns whether e is known to be an integer operand, and
+// whether its type is known at all. Unknown types must not use JS division.
+func (w *walker) integerExpr(e ast.Expr, sc *scope) (isInt, known bool) {
+	b, ok := w.underlyingBasic(e, sc)
+	if !ok {
+		return false, false
+	}
+	return b.Info()&types.IsInteger != 0, true
 }
 
 // signalCell resolves the state cell a .Set/.Update call writes: the signal
@@ -526,7 +618,7 @@ func (w *walker) signalCell(sig ast.Expr, sc *scope) *cell {
 		if c := sc.cellFor(x.Name); c != nil {
 			return c
 		}
-		return w.packageSignalCell(x.Name, sc)
+		return w.packageSignalCell(x, sc)
 	case *ast.SelectorExpr:
 		if id, ok := x.X.(*ast.Ident); ok && sc.state != nil {
 			key := id.Name + "." + x.Sel.Name
@@ -674,7 +766,7 @@ func (w *walker) bindTarget(e ast.Expr, sc *scope) (string, bool) {
 			}
 			// A package-level signal var (ui.TextInput(name) where
 			// name = ui.NewSignal("")): claim it lazily.
-			if c := w.packageSignalCell(x.Name, sc); c != nil {
+			if c := w.packageSignalCell(x, sc); c != nil {
 				return c.name, true
 			}
 		}

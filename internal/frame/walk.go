@@ -14,6 +14,7 @@ import (
 	"go/token"
 	"go/types"
 	"os"
+	"strconv"
 	"strings"
 
 	"golang.org/x/tools/go/packages"
@@ -228,8 +229,14 @@ func (w *walker) stmt(s ast.Stmt, parent *Node, sc *scope) {
 			// The body is what the click does: compile the state moves it
 			// makes, the same way a builder-method handler is compiled.
 			if js, ok, partial := w.stmtsJSPartial(st.Body.List, sc); ok {
-				n.OnClick = js
-				if partial {
+				if n.OnClick != "" {
+					// A builder chain may already have registered an OnClick
+					// before the terminal .Clicked(); both run in Go.
+					n.OnClick += "\n" + js
+				} else {
+					n.OnClick = js
+				}
+				if partial || n.Attr["data-partial"] != "" {
 					n.Attr["data-partial"] = "1"
 				}
 			} else {
@@ -260,7 +267,7 @@ func (w *walker) stmt(s ast.Stmt, parent *Node, sc *scope) {
 		w.a.st.Cond++
 	case *ast.ForStmt:
 		n := &Node{Kind: "loop", Label: w.exprText(st.Cond)}
-		w.setLoopCount(n, st.Cond, sc)
+		w.setLoopCount(n, st, sc)
 		w.walkBlock(st.Body, n, sc)
 		parent.Children = append(parent.Children, n)
 		w.a.st.Loop++
@@ -290,17 +297,72 @@ func (w *walker) stmt(s ast.Stmt, parent *Node, sc *scope) {
 	}
 }
 
-// setLoopCount compiles `i < n` of a counting for loop to the page runtime
-// when n is a literal or a state cell, so the loop shows the right number
-// of iterations (and re-counts when the cell changes).
-func (w *walker) setLoopCount(n *Node, cond ast.Expr, sc *scope) {
-	bin, ok := cond.(*ast.BinaryExpr)
-	if !ok || bin.Op != token.LSS {
+// setLoopCount compiles a conventional counting for loop
+// (`for i := start; i < end; i++`) to the page runtime. The init and post
+// statements are checked too: ignoring a non-zero start or a non-unit step
+// would render the wrong number of rows while claiming to be live.
+func (w *walker) setLoopCount(n *Node, st *ast.ForStmt, sc *scope) {
+	as, ok := st.Init.(*ast.AssignStmt)
+	if !ok || as.Tok != token.DEFINE || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
 		return
 	}
-	if js, ok := w.expr(bin.Y, sc); ok {
-		n.Count = js
+	loopVar, ok := as.Lhs[0].(*ast.Ident)
+	if !ok {
+		return
 	}
+	start, ok := intLiteral(as.Rhs[0])
+	if !ok {
+		return
+	}
+	bin, ok := st.Cond.(*ast.BinaryExpr)
+	if !ok || (bin.Op != token.LSS && bin.Op != token.LEQ) {
+		return
+	}
+	lhs, ok := bin.X.(*ast.Ident)
+	if !ok || lhs.Name != loopVar.Name {
+		return
+	}
+	unitStep := false
+	switch post := st.Post.(type) {
+	case *ast.IncDecStmt:
+		id, ok := post.X.(*ast.Ident)
+		unitStep = ok && id.Name == loopVar.Name && post.Tok == token.INC
+	case *ast.AssignStmt:
+		id, ok := post.Lhs[0].(*ast.Ident)
+		if ok && id.Name == loopVar.Name && post.Tok == token.ADD_ASSIGN && len(post.Rhs) == 1 {
+			if one, ok := intLiteral(post.Rhs[0]); ok && one == 1 {
+				unitStep = true
+			}
+		}
+	}
+	if !unitStep {
+		return
+	}
+	endJS, ok := w.expr(bin.Y, sc)
+	if !ok {
+		return
+	}
+	if start == 0 && bin.Op == token.LSS {
+		n.Count = endJS
+		return
+	}
+	adj := start
+	if bin.Op == token.LEQ {
+		adj--
+	}
+	n.Count = fmt.Sprintf("Math.max(0, (%s) - %d)", endJS, adj)
+}
+
+func intLiteral(e ast.Expr) (int, bool) {
+	lit, ok := e.(*ast.BasicLit)
+	if !ok || lit.Kind != token.INT {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(strings.ReplaceAll(lit.Value, "_", ""), 0, 64)
+	if err != nil {
+		return 0, false
+	}
+	return int(v), true
 }
 
 func (w *walker) walkBlock(b *ast.BlockStmt, parent *Node, sc *scope) {
@@ -442,7 +504,10 @@ func (w *walker) resolveCall(call *ast.CallExpr, sc *scope) (string, string, boo
 		return "", "", false, false
 	}
 	path := pn.Imported().Path()
-	return id.Name, sel.Sel.Name, path == w.a.uiPath, true
+	// Use the package's declared name, not the local import alias: component
+	// dispatch keys on "ui"/"ant" (import a ".../ant"; a.Button must still be
+	// the ant mapping, not a generic placeholder).
+	return pn.Imported().Name(), sel.Sel.Name, path == w.a.uiPath, true
 }
 
 // localOrPh handles calls whose callee is not a package-qualified factory:
@@ -495,6 +560,13 @@ func (w *walker) guardComponent(cond ast.Expr, sc *scope) (*Node, bool) {
 	// `if b.Clicked()` on a builder variable has no component root here —
 	// that node was already emitted where the variable was built.
 	if len(methods) < 2 {
+		return nil, false
+	}
+	// Only predicates that actually mean "activated by a click" may turn the
+	// then-block into an OnClick handler. A terminal .Focused() / .Disabled()
+	// is a condition, not a click action.
+	terminal := methods[len(methods)-1].sel
+	if terminal != "Clicked" && terminal != "Pressed" {
 		return nil, false
 	}
 	if pkgName, _, _, known := w.resolveCall(cur, sc); !known || pkgName == "" {
@@ -572,8 +644,8 @@ func (w *walker) walkDeclBody(v *viewFunc, parent *Node, state *compState) {
 // isUIShow reports whether the call is ui.Show(sig, body) — the v1 conditional
 // block wired to a signal.
 func (w *walker) isUIShow(call *ast.CallExpr, sc *scope) bool {
-	pkgName, fnName, native, _ := w.resolveCall(call, sc)
-	return native && pkgName == "ui" && fnName == "Show"
+	_, fnName, native, _ := w.resolveCall(call, sc)
+	return native && fnName == "Show"
 }
 
 // emitShow renders ui.Show(sig, func() { … }) as a live conditional whose
@@ -638,6 +710,13 @@ func (w *walker) applyMethods(n *Node, methods []methodCall, sc *scope) {
 			// Same treatment as the trailing ant.OnClick(…) option: compile
 			// the body so clicking the control moves the same state.
 			w.compileHandlers(n, m.sel, m.args, sc)
+			continue
+		case "Disabled":
+			if len(m.args) > 0 {
+				if v, ok := evalExpr(m.args[0], sc, w); ok {
+					setDisabled(n, v != "false")
+				}
+			}
 			continue
 		}
 		w.a.st.StyleCalls++
@@ -722,6 +801,14 @@ func (w *walker) styleExpr(e ast.Expr, n *Node, sc *scope) {
 	if pkgName == "" {
 		return
 	}
+	// ui.Element.Direction is RTL/LTR layout direction, not a style-package
+	// flex-direction combinator (its enum value would otherwise become
+	// `flex-direction: 0/1`). Only the style package's Direction maps to CSS.
+	if fnName == "Direction" && sc.pkg != nil && pkgName != "style" {
+		w.a.st.StyleCalls++
+		w.a.st.StyleIgnore++
+		return
+	}
 	switch fnName {
 	case "Of", "Hover", "Pressed", "Focused", "FocusVisible", "Disabled",
 		"Checked", "Invalid", "FocusWithin", "GroupHover", "GroupPressed",
@@ -748,16 +835,11 @@ func (w *walker) styleExpr(e ast.Expr, n *Node, sc *scope) {
 // resolveFunc finds the declaration of a called function that lives in the
 // analyzed app packages.
 func (a *analyzer) resolveFunc(p *packages.Package, call *ast.CallExpr) (string, *viewFunc, bool) {
-	var name string
-	var hasRecv bool
 	var obj types.Object
 	switch fun := call.Fun.(type) {
 	case *ast.Ident:
-		name = fun.Name
 		obj = p.TypesInfo.Uses[fun]
 	case *ast.SelectorExpr:
-		name = fun.Sel.Name
-		hasRecv = true
 		if sel, ok2 := p.TypesInfo.Selections[fun]; ok2 {
 			obj = sel.Obj()
 		} else {
@@ -789,13 +871,13 @@ func (a *analyzer) resolveFunc(p *packages.Package, call *ast.CallExpr) (string,
 	for _, f := range app.Syntax {
 		for _, d := range f.Decls {
 			fd, ok := d.(*ast.FuncDecl)
-			if !ok || fd.Body == nil || fd.Name.Name != name {
+			// Match the exact declaration object by position: matching only
+			// by name/receiver-presence picked the wrong receiver type when
+			// two same-package types define similarly named methods.
+			if !ok || fd.Body == nil || fd.Name == nil || fd.Name.Pos() != fn.Pos() {
 				continue
 			}
-			if hasRecv != (fd.Recv != nil && len(fd.Recv.List) > 0) {
-				continue
-			}
-			return path, &viewFunc{pkg: app, decl: fd, name: path + "." + name, recv: recvName(fd)}, true
+			return path, &viewFunc{pkg: app, decl: fd, name: path + "." + fn.Name(), recv: recvName(fd)}, true
 		}
 	}
 	return path, nil, false

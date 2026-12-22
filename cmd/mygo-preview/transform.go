@@ -65,33 +65,15 @@ func transformMain(src []byte, filename string) ([]byte, mainInfo, error) {
 	info.HasMain = true
 	info.Title, info.Width, info.Height = windowOptions(fset, f, mainDecl.Body)
 
-	var kept []ast.Stmt
-	for _, stmt := range mainDecl.Body.List {
-		if dropStatement(fset, stmt) {
-			info.Dropped++
-			continue
-		}
-		kept = append(kept, stmt)
-	}
+	kept := sanitizeStmts(fset, mainDecl.Body.List, &info, blockingNamesFor(f))
+	mainDecl.Body.List = kept
+	// Blank variables whose only readers were dropped, at every block depth.
+	// The parser's (deprecated but still populated) object links tell us
+	// exactly which identifier is the declaration of a `:=` variable and
+	// whether any reference to that object survives.
+	blankUnusedShortVars(mainDecl.Body)
+	kept = mainDecl.Body.List
 	info.Kept = len(kept)
-
-	// A `x := …` whose only reader was dropped becomes `_ = …`: the value is
-	// still built (it may register things), the variable is unused.
-	for i, stmt := range kept {
-		as, ok := stmt.(*ast.AssignStmt)
-		if !ok || as.Tok != token.DEFINE || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
-			continue
-		}
-		id, ok := as.Lhs[0].(*ast.Ident)
-		if !ok || id.Name == "_" {
-			continue
-		}
-		if usedIn(kept[i+1:], id.Name) || usedIn(kept[:i], id.Name) {
-			continue
-		}
-		as.Lhs[0] = ast.NewIdent("_")
-		as.Tok = token.ASSIGN // `_ := …` is not a statement
-	}
 
 	replacement := &ast.FuncDecl{
 		Name: ast.NewIdent("previewMain"),
@@ -124,12 +106,72 @@ func baseName(p string) string {
 	return p
 }
 
-// dropStatement reports whether stmt would block or kill a headless host.
-// The blocking call can sit anywhere in the statement, not just at its top:
-// `if err := mygo.App.Run(); err != nil { … }` is the usual shape.
-func dropStatement(fset *token.FileSet, stmt ast.Stmt) bool {
+// blockingNames are the local import names under which this file sees the
+// packages whose fatal/exit calls would kill the preview host.
+type blockingNames struct {
+	os, log map[string]bool
+}
+
+func blockingNamesFor(f *ast.File) blockingNames {
+	bn := blockingNames{os: map[string]bool{"os": true}, log: map[string]bool{"log": true}}
+	for _, imp := range f.Imports {
+		p, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		if p != "os" && p != "log" {
+			continue
+		}
+		name := p
+		if imp.Name != nil {
+			if imp.Name.Name == "_" || imp.Name.Name == "." {
+				continue
+			}
+			name = imp.Name.Name
+		}
+		if p == "os" {
+			bn.os[name] = true
+		} else {
+			bn.log[name] = true
+		}
+	}
+	return bn
+}
+
+func isBlockingCallName(name string, bn blockingNames) bool {
+	switch name {
+	case "app.Run":
+		return true
+	}
+	// mygo may be imported under any alias (m.App.Run), and an embedded
+	// selector may qualify it first; the App method suffix is unambiguous.
+	for _, tail := range []string{".App.Run", ".App.MustRun", ".App.Start", ".App.Quit", ".App.Stop", ".App.Terminate"} {
+		if strings.HasSuffix(name, tail) {
+			return true
+		}
+	}
+	for alias := range bn.os {
+		if name == alias+".Exit" {
+			return true
+		}
+	}
+	for alias := range bn.log {
+		switch name {
+		case alias + ".Fatal", alias + ".Fatalf", alias + ".Fatalln":
+			return true
+		}
+	}
+	return false
+}
+
+// containsBlockingCall reports whether n invokes a call that would block in a
+// native event loop or terminate the preview process.
+func containsBlockingCall(fset *token.FileSet, n ast.Node, bn blockingNames) bool {
+	if n == nil {
+		return false
+	}
 	drop := false
-	ast.Inspect(stmt, func(n ast.Node) bool {
+	ast.Inspect(n, func(n ast.Node) bool {
 		if drop {
 			return false
 		}
@@ -137,16 +179,194 @@ func dropStatement(fset *token.FileSet, stmt ast.Stmt) bool {
 		if !ok {
 			return true
 		}
-		switch callName(fset, call) {
-		case "mygo.App.Run", "mygo.App.MustRun", "mygo.App.Start", "mygo.App.Quit",
-			"mygo.App.Stop", "mygo.App.Terminate", "app.Run", "os.Exit",
-			"log.Fatal", "log.Fatalf", "log.Fatalln":
+		if isBlockingCallName(callName(fset, call), bn) {
 			drop = true
 			return false
 		}
 		return true
 	})
 	return drop
+}
+
+// sanitizeStmts removes blocking calls while preserving setup that happens
+// in the same statement. A whole statement is dropped only when the blocking
+// call is its own expression or sits in an if's init/condition (where the
+// control flow itself depends on the blocking result). Error branches such
+// as `if err := loadConfig(); err != nil { log.Fatal(err) }` keep their init
+// and condition and simply lose the fatal call — previously the whole if
+// vanished and loadConfig never ran.
+func sanitizeStmts(fset *token.FileSet, stmts []ast.Stmt, info *mainInfo, bn blockingNames) []ast.Stmt {
+	out := make([]ast.Stmt, 0, len(stmts))
+	for _, stmt := range stmts {
+		if kept := sanitizeStmt(fset, stmt, info, bn); kept != nil {
+			out = append(out, kept)
+		}
+	}
+	return out
+}
+
+func sanitizeStmt(fset *token.FileSet, stmt ast.Stmt, info *mainInfo, bn blockingNames) ast.Stmt {
+	switch s := stmt.(type) {
+	case *ast.IfStmt:
+		if containsBlockingCall(fset, s.Init, bn) || containsBlockingCall(fset, s.Cond, bn) {
+			info.Dropped++
+			return nil
+		}
+		s.Body.List = sanitizeStmts(fset, s.Body.List, info, bn)
+		if s.Else != nil {
+			switch e := s.Else.(type) {
+			case *ast.BlockStmt:
+				e.List = sanitizeStmts(fset, e.List, info, bn)
+			default:
+				if kept := sanitizeStmt(fset, e, info, bn); kept != nil {
+					s.Else = kept
+				} else {
+					s.Else = nil
+				}
+			}
+		}
+		return s
+	case *ast.BlockStmt:
+		s.List = sanitizeStmts(fset, s.List, info, bn)
+		return s
+	case *ast.ForStmt:
+		if containsBlockingCall(fset, s.Init, bn) || containsBlockingCall(fset, s.Cond, bn) ||
+			containsBlockingCall(fset, s.Post, bn) {
+			info.Dropped++
+			return nil
+		}
+		s.Body.List = sanitizeStmts(fset, s.Body.List, info, bn)
+		return s
+	case *ast.RangeStmt:
+		if containsBlockingCall(fset, s.X, bn) {
+			info.Dropped++
+			return nil
+		}
+		s.Body.List = sanitizeStmts(fset, s.Body.List, info, bn)
+		return s
+	case *ast.SwitchStmt:
+		if containsBlockingCall(fset, s.Init, bn) || containsBlockingCall(fset, s.Tag, bn) {
+			info.Dropped++
+			return nil
+		}
+		for _, c := range s.Body.List {
+			if cc, ok := c.(*ast.CaseClause); ok {
+				cc.Body = sanitizeStmts(fset, cc.Body, info, bn)
+			}
+		}
+		return s
+	case *ast.TypeSwitchStmt:
+		if containsBlockingCall(fset, s.Init, bn) || containsBlockingCall(fset, s.Assign, bn) {
+			info.Dropped++
+			return nil
+		}
+		for _, c := range s.Body.List {
+			if cc, ok := c.(*ast.CaseClause); ok {
+				cc.Body = sanitizeStmts(fset, cc.Body, info, bn)
+			}
+		}
+		return s
+	case *ast.SelectStmt:
+		for _, c := range s.Body.List {
+			if cc, ok := c.(*ast.CommClause); ok {
+				if containsBlockingCall(fset, cc.Comm, bn) {
+					info.Dropped++
+					continue
+				}
+				cc.Body = sanitizeStmts(fset, cc.Body, info, bn)
+			}
+		}
+		// Drop clauses whose communication contained a blocking call.
+		kept := s.Body.List[:0]
+		for _, c := range s.Body.List {
+			if cc, ok := c.(*ast.CommClause); ok && containsBlockingCall(fset, cc.Comm, bn) {
+				continue
+			}
+			kept = append(kept, c)
+		}
+		s.Body.List = kept
+		return s
+	case *ast.LabeledStmt:
+		inner := sanitizeStmt(fset, s.Stmt, info, bn)
+		if inner == nil {
+			return nil
+		}
+		s.Stmt = inner
+		return s
+	default:
+		if containsBlockingCall(fset, stmt, bn) {
+			info.Dropped++
+			return nil
+		}
+		return stmt
+	}
+}
+
+// blankUnusedShortVars rewrites `x := expr` to `_ = expr` (and `a, b :=` to
+// `_, b :=` etc.) when the short-declared variable has no remaining readers
+// anywhere in the function after blocking statements were removed. It walks
+// nested blocks too, so an error message built and then only logged by a
+// dropped log.Fatal in an if branch does not fail compilation.
+func blankUnusedShortVars(body *ast.BlockStmt) {
+	defIDs := map[*ast.Ident]bool{}
+	byObj := map[*ast.Object][]*ast.Ident{}
+	var objs []*ast.Object
+	ast.Inspect(body, func(n ast.Node) bool {
+		as, ok := n.(*ast.AssignStmt)
+		if !ok || as.Tok != token.DEFINE {
+			return true
+		}
+		for _, lhs := range as.Lhs {
+			id, ok := lhs.(*ast.Ident)
+			if !ok || id.Name == "_" || id.Obj == nil || id.Obj.Decl != as {
+				continue
+			}
+			if _, seen := byObj[id.Obj]; !seen {
+				objs = append(objs, id.Obj)
+			}
+			defIDs[id] = true
+			byObj[id.Obj] = append(byObj[id.Obj], id)
+		}
+		return true
+	})
+	var shortStmts []*ast.AssignStmt
+	ast.Inspect(body, func(n ast.Node) bool {
+		if as, ok := n.(*ast.AssignStmt); ok && as.Tok == token.DEFINE {
+			shortStmts = append(shortStmts, as)
+		}
+		return true
+	})
+	used := map[*ast.Object]bool{}
+	ast.Inspect(body, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && id.Obj != nil && !defIDs[id] {
+			used[id.Obj] = true
+		}
+		return true
+	})
+	for _, obj := range objs {
+		if used[obj] {
+			continue
+		}
+		for _, id := range byObj[obj] {
+			id.Name = "_"
+		}
+	}
+	for _, as := range shortStmts {
+		// A short declaration is only legal when at least one LHS still
+		// *declares* a new variable. In `app, err := NewApp()` where err was
+		// already declared in this scope, blanking app alone leaves no new
+		// variable, so the statement must become a plain assignment.
+		newRemains := false
+		for _, lhs := range as.Lhs {
+			if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" && defIDs[id] {
+				newRemains = true
+				break
+			}
+		}
+		if !newRemains {
+			as.Tok = token.ASSIGN
+		}
+	}
 }
 
 // callName renders a call's function expression (e.g. "mygo.App.Run").

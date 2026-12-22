@@ -53,7 +53,7 @@ type gen struct {
 	// the page's rebuild requests into the supervisor.
 	built   []stamp
 	content map[string][]byte
-	wake    chan struct{}
+	wake    chan wakeEvent
 	// child is the running preview host and parentEnd the write end of its
 	// stdin pipe: closing it tells the host the tool is gone. childGone is
 	// closed by the reaper — the single cmd.Wait caller — once the process is
@@ -96,6 +96,25 @@ type gen struct {
 	// instead of what is on disk; buildOut redirects its output exe.
 	bufOverride map[string][]byte
 	buildOut    string
+	// timing records the phases of the rebuild round the supervisor is
+	// running now (nil between rounds and on speculative prebuild clones).
+	timing *roundTimes
+	// roundSnapshot is the source snapshot the current round started from;
+	// instrumentation reuses it instead of reading the tree again.
+	roundSnapshot map[string][]byte
+	startHintDone bool
+	// checkEpoch is the listing key the cached checks and sites belong to;
+	// written remembers the hash of what this generator last wrote where.
+	checkEpoch string
+	written    map[string]string
+}
+
+// wakeEvent is a generic wake (zero dead) or a host death tied to the exact
+// child instance. A death queued while that child was being replaced must not
+// wake the fresh host into a redundant reload; the child channel lets the
+// waiter discard stale deaths without losing a real death of the new child.
+type wakeEvent struct {
+	dead chan struct{}
 }
 
 // overlayJSON is the go build -overlay payload.
@@ -117,30 +136,34 @@ func newGen(root, hostPkg string) *gen {
 		state:   filepath.Join(dir, "state.json"),
 		navFile: filepath.Join(dir, "nav.json"),
 		hostPkg: hostPkg,
-		wake:    make(chan struct{}, 1),
+		wake:    make(chan wakeEvent, 1),
 	}
 }
 
 // setup writes everything that depends on the project layout: the private
 // modfile, the vendored host, the generated entry and the overlay.
 func (g *gen) setup(cfg *config, p *project) error {
+	t := time.Now()
 	if err := os.MkdirAll(filepath.Join(g.dir, "app"), 0o755); err != nil {
 		return err
 	}
 	// A private copy of go.mod/go.sum keeps the project's own files untouched
 	// while the preview adds the host requirement.
-	if err := copyFile(filepath.Join(g.root, "go.mod"), g.modfile); err != nil {
+	if err := copyFileIfChanged(filepath.Join(g.root, "go.mod"), g.modfile); err != nil {
 		return err
 	}
 	if _, err := os.Stat(filepath.Join(g.root, "go.sum")); err == nil {
-		if err := copyFile(filepath.Join(g.root, "go.sum"), g.sumfile); err != nil {
+		if err := copyFileIfChanged(filepath.Join(g.root, "go.sum"), g.sumfile); err != nil {
 			return err
 		}
 	}
+	g.phase("准备.modfile", t)
+	t = time.Now()
 	gen2, version, err := vendorHostlib(g.root, g.modfile, filepath.Join(g.dir, "hostlib"), g.hostPkg)
 	if err != nil {
 		return err
 	}
+	g.phase("准备.vendor", t)
 	cfg.mygoGen = gen2
 	cfg.mygoVersion = version
 
@@ -154,6 +177,7 @@ func (g *gen) setup(cfg *config, p *project) error {
 // setupApp generates a bridge that adds the preview entry to the app's own
 // main package through an overlay, so no file in the project changes.
 func (g *gen) setupApp(cfg *config, p *project) error {
+	t := time.Now()
 	src, err := os.ReadFile(p.mainFile)
 	if err != nil {
 		return err
@@ -172,6 +196,7 @@ func (g *gen) setupApp(cfg *config, p *project) error {
 		}
 		g.lastMainOut = append(g.lastMainOut[:0], out...)
 	}
+	g.phase("准备.main", t)
 	cfg.mainInfo = info
 	if info.Width > 0 && !cfg.sizeSet {
 		cfg.width = info.Width
@@ -179,13 +204,15 @@ func (g *gen) setupApp(cfg *config, p *project) error {
 	if info.Height > 0 && !cfg.sizeSet {
 		cfg.height = info.Height
 	}
-	if info.Title != "" && cfg.title == "" {
-		cfg.title = info.Title
-	}
-	if cfg.title == "" {
-		cfg.title = filepath.Base(p.pkgDir)
+	if !cfg.titleSet {
+		if info.Title != "" {
+			cfg.title = info.Title
+		} else {
+			cfg.title = filepath.Base(p.pkgDir)
+		}
 	}
 
+	t = time.Now()
 	entryDst := filepath.Join(g.dir, "app", "entry.go.txt")
 	entry := g.appEntry(cfg, p)
 	if !bytes.Equal(entry, g.lastEntry) {
@@ -202,12 +229,17 @@ func (g *gen) setupApp(cfg *config, p *project) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(g.overlay, b, 0o644); err != nil {
+	if err := writeFileIfChanged(g.overlay, b); err != nil {
 		return err
 	}
+	g.phase("准备.entry", t)
+	t = time.Now()
 	target := packagePattern(g.root, p.pkgDir)
-	views := p.allViews(p.parsed)
-	crossViews := collectCrossViews(g.root, p.path, p.pkgDir)
+	views := p.allViews(p.refreshParsedSnap(nil, g.roundSnapshot))
+	g.phase("准备.views", t)
+	t = time.Now()
+	crossViews := collectCrossViewsSnapshot(g.root, p.path, p.pkgDir, g.roundSnapshot)
+	g.phase("准备.cross", t)
 	cfgSnap := *cfg
 	g.srcMu.Lock()
 	g.baseOverlay = ov.Replace
@@ -231,11 +263,11 @@ func (g *gen) setupLib(cfg *config, p *project) error {
 		cfg.title = filepath.Base(p.pkgDir)
 	}
 	// No overlay is needed: the entry is an ordinary file in the generated dir.
-	if err := os.WriteFile(g.overlay, []byte(`{"Replace":{}}`), 0o644); err != nil {
+	if err := writeFileIfChanged(g.overlay, []byte(`{"Replace":{}}`)); err != nil {
 		return err
 	}
 	src := g.libEntry(cfg, p)
-	if err := os.WriteFile(filepath.Join(dir, "main.go"), src, 0o644); err != nil {
+	if err := writeFileIfChanged(filepath.Join(dir, "main.go"), src); err != nil {
 		return err
 	}
 	// Do NOT reset the instrumentation state here every round: the library
@@ -246,7 +278,7 @@ func (g *gen) setupLib(cfg *config, p *project) error {
 	g.baseOverlay = map[string]string{}
 	g.transformedMain = ""
 	g.target = "./.mygopreview/lib"
-	g.views = p.allViews(p.parsed)
+	g.views = p.allViews(p.refreshParsedSnap(nil, g.roundSnapshot))
 	g.preEpoch++ // the generated entry may have changed; discard old prebuilds
 	g.srcMu.Unlock()
 	return nil
@@ -488,12 +520,13 @@ func (g *gen) build() (next, out string, err error) {
 	os.MkdirAll(filepath.Dir(next), 0o755)
 	// -buildvcs=false: the preview is not a release artefact, and stamping
 	// vcs.revision/modified into every rebuild costs three git invocations
-	// (for-each-ref, log, cat-file) per save. -ldflags=-w drops DWARF, which a
-	// preview never needs: together ~25% off an incremental rebuild on the
-	// Gallery (2.85s -> 2.14s measured).
+	// (for-each-ref, log, cat-file) per save. -ldflags=-w drops DWARF and -s
+	// the symbol table, which a preview never needs: together ~25% off an
+	// incremental rebuild on the Gallery (2.85s -> 2.14s measured), and a
+	// smaller image for a real-time scanner to check before first launch.
 	// Debug symbols in the user's own flags are left alone: these only apply
 	// when the project sets none.
-	args := []string{"build", "-buildvcs=false", "-ldflags=-w", "-modfile=" + g.modfile, "-o", next}
+	args := []string{"build", "-buildvcs=false", "-ldflags=-s -w", "-modfile=" + g.modfile, "-o", next}
 	if os.Getenv("MYGO_PREVIEW_DEBUG_X") != "" {
 		args = append(args, "-x")
 	}
@@ -598,6 +631,25 @@ func copyFile(src, dst string) error {
 	return err
 }
 
+// writeFileIfChanged writes only when the content differs. Rewriting a file
+// with the same bytes costs a disk write and a file-watch or antivirus
+// notification, and nothing else.
+func writeFileIfChanged(path string, data []byte) error {
+	if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, data) {
+		return nil
+	}
+	return os.WriteFile(path, data, 0o644)
+}
+
+// copyFileIfChanged is copyFile through writeFileIfChanged.
+func copyFileIfChanged(src, dst string) error {
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	return writeFileIfChanged(dst, data)
+}
+
 // runApp is the whole app-mode pipeline: generate, build, serve, watch.
 func runApp(cfg *config, p *project) error {
 	applySize(cfg)
@@ -627,7 +679,6 @@ func runApp(cfg *config, p *project) error {
 // and the error shows up in the browser banner.
 func (g *gen) supervise(cfg *config) error {
 	g.watchInterrupts()
-	cfg.control = g.startControl()
 	g.noValues = cfg.noValues
 	if g.pre == nil {
 		// The cache is process-local (in memory), so on-disk leftovers from a
@@ -637,6 +688,9 @@ func (g *gen) supervise(cfg *config) error {
 		g.pre = newPrebuildState()
 		defer g.stopPrebuild()
 	}
+	// Publish the control endpoint only after the fields its handlers read
+	// (noValues, pre) are initialised.
+	cfg.control = g.startControl()
 	g.built = snapshot(watchFiles(g.root))
 	// Prefer change events over clock-based polling: an in-place overwrite of
 	// the same length may not move LastWriteTime on NTFS, which is precisely the
@@ -654,18 +708,60 @@ func (g *gen) supervise(cfg *config) error {
 	// retrySetup skips one round of waiting: after a setup failure we give the
 	// editor a settle window and try again before going back to sleep.
 	retrySetup := false
+	// What the fallback ticker compares against: the sources of the last round
+	// we attempted (successful or not). Comparing against the last successful
+	// build made a persistent compile error look dirty every 2 seconds and
+	// rebuilt forever.
+	observed := g.sourcesSnapshot()
 	for {
+		// A fresh recorder per round: the log line at the end says where the
+		// time went, compile and everything else separately.
+		g.timing = newRoundTimes()
 		if !first && !retrySetup {
 			if watcher != nil {
-				waitWorkEvents(cfg.root, g.tag, g.wake, watcher.changed)
+				waitWorkEvents(cfg.root, g.tag, g.wake, g.currentGone, watcher, func() bool {
+					// fsnotify is the primary detector here; the ticker is
+					// only the safety net for lost events, so an idle tick
+					// stats the tree and reads every source only when a stamp
+					// moved (a full content read every 2 s is disk traffic the
+					// editor and the compiler feel).
+					if firstChange(g.built, snapshot(watchFiles(g.root))) == "" {
+						return false
+					}
+					return !sameSourceContent(g.sourcesSnapshot(), observed)
+				}, g.timing)
 			} else {
-				waitWork(cfg.root, g.tag, cfg.interval, g.wake)
+				waitWork(cfg.root, g.tag, cfg.interval, g.wake, g.currentGone, g.timing)
 			}
 		}
+		wasRetry := retrySetup
 		retrySetup = false
 		// Regenerate the entry and overlay every round: main.go may have
 		// changed shape, and the modfile must track the project's go.mod.
-		prep := time.Now()
+		// Capture the source bytes before setup/build reads them. Recording
+		// bytes from *after* the build would mark a save that landed while
+		// compiling as already built and silently lose it.
+		tRound := time.Now()
+		roundContent := g.sourcesSnapshot()
+		g.roundSnapshot = roundContent
+		g.phase("快照.读取", tRound)
+		observed = roundContent
+		alive := g.hostAlive()
+		t := time.Now()
+		sourcesSame := !first && alive && !g.sourcesChangedFrom(roundContent)
+		g.phase("快照.比对", t)
+		// Literal-only edits do not need the expensive per-round setup (project
+		// parse, all-views scan, cross-package discovery, entry regeneration).
+		// Try the value table against the last build FIRST; structural edits
+		// fail this check cheaply and continue to setup below.
+		if !first && alive && !sourcesSame && g.instrumented && g.instOverlay != nil {
+			t = time.Now()
+			if g.applyValueFastPath(cfg, roundContent) {
+				g.phase("热值.判定", t)
+				continue
+			}
+			g.phase("热值.判定", t)
+		}
 		if err := g.setup(cfg, g.proj); err != nil {
 			if first {
 				return err // nothing is serving yet: a startup failure is fatal
@@ -677,15 +773,17 @@ func (g *gen) supervise(cfg *config) error {
 			// host keeps its build. One quick retry covers a file still being
 			// written; after that, wait for the next save.
 			fmt.Printf("%s  setup failed (last good build keeps serving):\n%s\n", g.tag, indent(clip(err.Error(), 1200)))
+			fmt.Println(g.roundLine("本轮未完成", tRound))
 			pushBuildErr(cfg.baseURL(), clip(err.Error(), 4000))
 			time.Sleep(cfg.interval)
-			retrySetup = true
+			// One quick retry covers a file still being written; after that
+			// go back to waiting for the next save instead of hammering setup
+			// every interval forever on persistent syntax errors.
+			retrySetup = !wasRetry
 			continue
 		}
-		prepCost := time.Since(prep)
-
-		alive := g.hostAlive()
-		if !first && alive && !g.sourcesChanged() {
+		// (sourcesSame was computed before the fast value path above.)
+		if sourcesSame {
 			// Asked to refresh, but no Go file changed: rebuild the view tree
 			// inside the running host. Milliseconds, and state survives.
 			if d, err := reloadHost(cfg); err == nil {
@@ -693,36 +791,12 @@ func (g *gen) supervise(cfg *config) error {
 				// stale compile error from an intermediate broken save
 				// must not stay in the banner.
 				pushBuildErr(cfg.baseURL(), "")
-				fmt.Printf("%s  视图已重建 %v（源码未变，未重新编译）\n", g.tag, d.Round(time.Millisecond))
+				fmt.Printf("%s  视图已重建 %v（源码未变，未重新编译；整轮 %v）\n", g.tag, d.Round(time.Millisecond), g.timing.total().Round(time.Millisecond))
 				continue
 			} else if os.Getenv("MYGO_PREVIEW_VERBOSE") != "" {
 				fmt.Printf("%s  原地重建失败，改走重编译：%v\n", g.tag, err)
 			}
 			// fall through to the recompile path below
-		}
-
-		// A design-time literal changed (any length text, colour string,
-		// number, boolean): swap the value table in the running host. No
-		// compile, no restart, and the view tree (state) survives. For
-		// unmapped files (e.g. comments only) this is a plain no-op.
-		if !first && alive && g.instrumented && g.instOverlay != nil {
-			if updates, changed, ok, snap := g.valueOnlyChanges(); ok {
-				if !changed {
-					g.rememberApplied(snap)
-					fmt.Printf("%s  仅注释或空白变化，无需编译\n", g.tag)
-					continue
-				}
-				// Record the exact bytes the comparison consumed, not a fresh
-				// read taken after the request: a save landing in between must
-				// stay a change for the next round.
-				if d, n, err := applyValues(cfg, updates); err == nil {
-					g.rememberApplied(snap)
-					fmt.Printf("%s  设计值已热更新（%d 处）%v，未重编译\n", g.tag, n, d.Round(time.Millisecond))
-					continue
-				} else if os.Getenv("MYGO_PREVIEW_VERBOSE") != "" {
-					fmt.Printf("%s  值热更新失败，改走重编译：%v\n", g.tag, err)
-				}
-			}
 		}
 
 		// Literal instrumentation before a compile: rewrite safe design-time
@@ -774,6 +848,7 @@ func (g *gen) supervise(cfg *config) error {
 		} else {
 			built, out, err = g.build()
 		}
+		g.phase("编译", t0)
 		// A build failure on instrumented code may be the instrumenter's
 		// fault (an unusual construct the type-checker allowed but the
 		// compiler rejects). Retry the same sources uninstrumented before
@@ -785,12 +860,14 @@ func (g *gen) supervise(cfg *config) error {
 			g.manifest = nil
 			g.instrumented = false
 			if werr := g.writeOverlay(g.baseOverlay); werr == nil {
+				t2 := time.Now()
 				if b2, out2, err2 := g.build(); err2 == nil {
 					built, out, err = b2, out2, nil
 				} else {
 					out = out + "\n" + out2
 					err = err2
 				}
+				g.phase("编译.重试", t2)
 			}
 		}
 		if err != nil {
@@ -800,20 +877,25 @@ func (g *gen) supervise(cfg *config) error {
 			pushBuilding(cfg, false)
 			pushBuildErr(cfg.baseURL(), clip(out, 4000))
 			fmt.Printf("%s  build failed (last good build keeps serving):\n%s\n", g.tag, indent(clip(out, 1200)))
+			fmt.Println(g.roundLine("本轮未完成", tRound))
 			first = false
 			continue
 		}
-		buildCost := time.Since(t0)
 		tail := time.Now()
 		pushBuildErr(cfg.baseURL(), "")
 		dumpState(cfg)
 		fetchNavLog(cfg, g.navFile)
+		g.phase("换进程.状态", tail)
+		t = time.Now()
 		g.stopChild()
+		g.phase("换进程.停止", t)
+		t = time.Now()
 		if err := g.install(built); err != nil {
 			pushBuilding(cfg, false)
 			return err
 		}
-		swapCost := time.Since(tail)
+		g.phase("换进程.安装", t)
+		t = time.Now()
 		g.srcMu.Lock()
 		g.preEpoch++
 		g.srcMu.Unlock()
@@ -837,7 +919,10 @@ func (g *gen) supervise(cfg *config) error {
 		if pipeErr == nil {
 			cmd.Stdin = stdinR
 		}
+		g.phase("换进程.准备", t)
+		tStart := time.Now()
 		if err := cmd.Start(); err != nil {
+			g.phase("换进程.start", tStart)
 			if pipeErr == nil {
 				stdinR.Close()
 				stdinW.Close()
@@ -848,8 +933,10 @@ func (g *gen) supervise(cfg *config) error {
 		if pipeErr == nil {
 			stdinR.Close() // the child holds its own copy
 		}
+		g.phase("换进程.start", tStart)
+		g.slowStartHint(time.Since(tStart))
 		gone := g.setChild(cmd, stdinW)
-		g.rememberSources()
+		g.rememberApplied(roundContent)
 		// Reap the host in the background: without a Wait(), ProcessState
 		// stays nil forever and the supervisor's host-exited check never
 		// fires — a crashed host left the tool waiting on a dead port while
@@ -862,14 +949,27 @@ func (g *gen) supervise(cfg *config) error {
 		go func(cmd *exec.Cmd, gone chan struct{}) {
 			cmd.Wait()
 			close(gone)
-			select {
-			case g.wake <- struct{}{}:
-			default:
+			// Only an unexpected exit is work for the supervisor. stopChild
+			// clears g.child before killing the old host for a rebuild; that
+			// intentional exit must not queue a wake that makes the freshly
+			// started host do a redundant reload (and bump reloads/state).
+			g.mu.Lock()
+			unexpected := g.child == cmd
+			g.mu.Unlock()
+			if unexpected {
+				// Never drop a death notification because a stale wake is still
+				// buffered: blocking send is fine (gone is already closed, so
+				// stopChild does not wait for this goroutine), and the waiter
+				// drains/ignores stale events until this current one arrives.
+				g.wake <- wakeEvent{dead: gone}
 			}
 		}(cmd, gone)
 		if first {
 			first = false
-			if u := waitSession(g.session, 20*time.Second); u != "" {
+			tw := time.Now()
+			u := waitSession(g.session, 20*time.Second)
+			g.phase("宿主启动", tw)
+			if u != "" {
 				cfg.setURL(u)
 				// Reuse the port the OS handed out, so a rebuild does not move
 				// the page the browser (or an editor webview) already shows.
@@ -878,9 +978,11 @@ func (g *gen) supervise(cfg *config) error {
 				// port. Rewrite it now with the real address: every rebuild
 				// (and every speculative prebuild) then binds the same port
 				// the browser already holds, instead of a fresh random one.
+				te := time.Now()
 				if err := g.rewriteEntry(cfg); err != nil {
 					verbosef("entry rewrite after start: %v", err)
 				}
+				g.phase("换进程.入口", te)
 				fmt.Printf("\n  %s预览地址  %s\n", g.tag, u)
 				if cfg.tag == "" {
 					fmt.Printf("  改动即生效；关闭这个窗口（Ctrl+C）预览就停止。\n\n")
@@ -900,10 +1002,20 @@ func (g *gen) supervise(cfg *config) error {
 					}
 				}()
 			}
+		} else {
+			tw := time.Now()
+			u := waitSession(g.session, 20*time.Second)
+			g.phase("宿主启动", tw)
+			// Do not report a rebuild as done before the replacement host is
+			// actually serving: a queued host-exit wake would otherwise race
+			// the next round and hit a socket that is not listening yet.
+			if u == "" {
+				fmt.Printf("%s  新宿主尚未写出会话文件（继续等待其就绪）\n", g.tag)
+			}
 		}
 		pushBuilding(cfg, false)
-		fmt.Printf("%s  重建完成 %v（准备 %v + 编译链接 %v + 换进程 %v）\n", g.tag,
-			(buildCost + prepCost + swapCost).Round(time.Millisecond), prepCost.Round(time.Millisecond), buildCost.Round(time.Millisecond), swapCost.Round(time.Millisecond))
+		fmt.Println(g.roundLine("重建完成", tRound))
+		verbosef("轮次明细 %s", g.timing.detailString())
 	}
 }
 
@@ -912,26 +1024,47 @@ func (g *gen) supervise(cfg *config) error {
 // a clock. Events are already debounced by the watcher, so there is no settle
 // step. A host death needs no special case: the reaper signals the same wake
 // channel, so a crashed host is treated as work and rebuilt.
-func waitWorkEvents(root, tag string, wake <-chan struct{}, changed <-chan string) {
+func waitWorkEvents(root, tag string, wake <-chan wakeEvent, currentDead func() chan struct{}, w *sourceWatcher, dirty func() bool, rt *roundTimes) {
+	changed := w.changed
+	// Content polling is only a safety net behind fsnotify; it catches events
+	// lost after startup (watch error/overflow, deleted directory) that would
+	// otherwise leave the preview silent until some unrelated save.
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
 	for {
 		select {
-		case <-wake:
+		case ev := <-wake:
+			if ev.dead != nil && currentDead != nil && ev.dead != currentDead() {
+				continue // death of a host already replaced by the current build
+			}
 			fmt.Printf("%s  收到重建请求\n", tag)
 			return
 		case name := <-changed:
+			// The watcher already let the write burst settle before handing
+			// the change over. That wait is latency between the save and the
+			// round, so it is timed like any other phase.
+			rt.add("等待.防抖", w.debounce())
 			fmt.Printf("%s  change in %s\n", tag, name)
 			return
+		case <-ticker.C:
+			if dirty != nil && dirty() {
+				fmt.Printf("%s  change detected by fallback scan\n", tag)
+				return
+			}
 		}
 	}
 }
 
-func waitWork(root, tag string, interval time.Duration, wake <-chan struct{}) {
+func waitWork(root, tag string, interval time.Duration, wake <-chan wakeEvent, currentDead func() chan struct{}, rt *roundTimes) {
 	before := snapshot(watchFiles(root))
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
 	for {
 		select {
-		case <-wake:
+		case ev := <-wake:
+			if ev.dead != nil && currentDead != nil && ev.dead != currentDead() {
+				continue
+			}
 			fmt.Printf("%s  收到重建请求\n", tag)
 			return
 		case <-tick.C:
@@ -940,7 +1073,9 @@ func waitWork(root, tag string, interval time.Duration, wake <-chan struct{}) {
 				// Save-as often writes a file more than once (temp file +
 				// rename). Wait for the writes to settle so one save is one
 				// rebuild instead of two.
+				ts := time.Now()
 				settle(root, interval)
+				rt.add("等待.静默", time.Since(ts))
 				fmt.Printf("%s  change in %s\n", tag, name)
 				return
 			}
@@ -1015,6 +1150,24 @@ func (g *gen) sourcesChanged() bool {
 	return false
 }
 
+// sourcesChangedFrom is sourcesChanged answered from a snapshot that was
+// just taken, so a round reads every source once instead of once per question.
+func (g *gen) sourcesChangedFrom(now map[string][]byte) bool {
+	if g.built == nil || g.content == nil {
+		return true
+	}
+	if len(now) != len(g.content) {
+		return true
+	}
+	for f, before := range g.content {
+		b, ok := now[f]
+		if !ok || !bytes.Equal(before, b) {
+			return true
+		}
+	}
+	return false
+}
+
 // rememberSources records the state a successful build was made from: file
 // stamps (a cheap "unchanged" shortcut) and the sources themselves, so a
 // one-word edit can be patched into the running image instead of recompiling
@@ -1023,16 +1176,57 @@ func (g *gen) rememberSources() {
 	g.rememberApplied(g.sourcesSnapshot())
 }
 
-// sourcesSnapshot reads every watched source now.
+// slowStartHint explains, once, a slow first launch of a freshly installed
+// exe. On Windows a real-time scanner checks every new executable image
+// before it may run, and the preview writes one per rebuild.
+func (g *gen) slowStartHint(d time.Duration) {
+	if d < 600*time.Millisecond || g.startHintDone {
+		return
+	}
+	g.startHintDone = true
+	fmt.Printf("%s  新预览程序首次启动用了 %v：常见原因是安全软件在扫描新生成的 exe；把项目的 .mygopreview 与 Go 构建缓存（GOCACHE）加入实时防护排除项通常可消除\n",
+		g.tag, d.Round(time.Millisecond))
+}
+
+// sourcesSnapshot reads every watched source now, as this generator sees it
+// (a speculative clone reads its unsaved buffers).
 func (g *gen) sourcesSnapshot() map[string][]byte {
 	files := watchFiles(g.root)
 	content := make(map[string][]byte, len(files))
+	// Reading a thousand sources is disk-latency bound: a few readers at once
+	// turn hundreds of milliseconds into tens.
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 16)
 	for _, f := range files {
-		if b, err := os.ReadFile(f); err == nil {
+		wg.Add(1)
+		go func(f string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			b, err := g.sourceBytes(f)
+			if err != nil {
+				return
+			}
+			mu.Lock()
 			content[f] = b
+			mu.Unlock()
+		}(f)
+	}
+	wg.Wait()
+	return content
+}
+
+func sameSourceContent(a, b map[string][]byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for path, av := range a {
+		if bv, ok := b[path]; !ok || !bytes.Equal(av, bv) {
+			return false
 		}
 	}
-	return content
+	return true
 }
 
 // rememberApplied records a snapshot whose change was applied (or compiled):
@@ -1068,7 +1262,7 @@ func (g *gen) startControl() string {
 			return
 		}
 		select {
-		case g.wake <- struct{}{}:
+		case g.wake <- wakeEvent{}:
 		default:
 		}
 		rw.Header().Set("Content-Type", "application/json")
@@ -1268,6 +1462,32 @@ func applyValues(cfg *config, updates []valueUpdate) (time.Duration, int, error)
 	return time.Duration(out.ReloadMS * float64(time.Millisecond)), out.Count, nil
 }
 
+// applyValueFastPath handles a literal-only save (or a comment/whitespace-only
+// save) before the expensive setup pass. It reports true when the round is
+// complete and the supervisor should continue with the next round.
+func (g *gen) applyValueFastPath(cfg *config, roundContent map[string][]byte) bool {
+	updates, changed, ok, snap := g.valueOnlyChanges(roundContent)
+	if !ok {
+		return false
+	}
+	if !changed {
+		g.rememberApplied(snap)
+		fmt.Printf("%s  仅注释或空白变化，无需编译（整轮 %v）\n", g.tag, g.timing.total().Round(time.Millisecond))
+		return true
+	}
+	// Record the exact bytes the comparison consumed, not a fresh read taken
+	// after the request: a save landing in between must stay a change for the
+	// next round.
+	if d, n, err := applyValues(cfg, updates); err == nil {
+		g.rememberApplied(snap)
+		fmt.Printf("%s  设计值已热更新（%d 处）宿主 %v，整轮 %v，未重编译\n", g.tag, n, d.Round(time.Millisecond), g.timing.total().Round(time.Millisecond))
+		return true
+	} else if os.Getenv("MYGO_PREVIEW_VERBOSE") != "" {
+		fmt.Printf("%s  值热更新失败，改走重编译：%v\n", g.tag, err)
+	}
+	return false
+}
+
 var valueEpoch atomic.Int64
 
 // nextValueEpoch is strictly increasing even if the wall clock goes backwards
@@ -1327,7 +1547,9 @@ func waitSession(path string, d time.Duration) string {
 				return s.URL
 			}
 		}
-		time.Sleep(100 * time.Millisecond)
+		// A 20 ms poll keeps up to 100 ms of quantisation out of the measured
+		// and the perceived host start.
+		time.Sleep(20 * time.Millisecond)
 	}
 	return ""
 }
@@ -1350,6 +1572,12 @@ func (g *gen) hostAlive() bool {
 	default:
 		return true
 	}
+}
+
+func (g *gen) currentGone() chan struct{} {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.childGone
 }
 
 // stopChild kills the running host, if any. The reaper owns cmd.Wait, so
@@ -1455,7 +1683,9 @@ func watchFiles(root string) []string {
 			}
 			return nil
 		}
-		if strings.HasSuffix(path, ".go") {
+		base := info.Name()
+		if strings.HasSuffix(base, ".go") && !strings.HasSuffix(base, "_test.go") &&
+			!strings.HasPrefix(base, ".") && !strings.HasPrefix(base, "_") {
 			out = append(out, path)
 		}
 		return nil

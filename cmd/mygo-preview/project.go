@@ -1,17 +1,25 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha1"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/parser"
 	"go/token"
+	"go/types"
+	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 )
 
 // project is what the tool learned about the target module.
@@ -62,33 +70,17 @@ func (p *project) allViews(parsedFiles []parsedFile) []viewInfo {
 	for _, pf := range parsedFiles {
 		for _, d := range pf.file.Decls {
 			fn, ok := d.(*ast.FuncDecl)
-			if !ok || fn.Name == nil || !fn.Name.IsExported() || fn.Body == nil {
+			if !ok {
 				continue
 			}
-			usesCtx, arity := viewParams(fn.Type.Params)
-			if arity > 1 {
+			v, ok := viewInfoFor(pf.file, fn)
+			if !ok {
 				continue
 			}
-			if fn.Recv != nil && len(fn.Recv.List) > 0 {
-				if fn.Name.Name == "View" && usesCtx {
-					recv := typeName(fn.Recv.List[0].Type)
-					ctor := p.view.Ctor
-					if ctor == "" && recv == p.view.Recv {
-						ctor = p.view.Ctor
-					}
-					add(viewInfo{Kind: "method", Name: fn.Name.Name, Recv: recv, Ctor: ctor, UsesContext: usesCtx})
-				}
-				continue
+			if v.Kind == "method" {
+				v.Ctor = findCtor(parsedFiles, v.Recv)
 			}
-			if usesCtx || arity == 0 {
-				// A no-arg function is only a view if it builds UI *and*
-				// returns nothing: NewApp() *App assembles an instance and is
-				// the app's constructor, not something to preview.
-				if arity == 0 && fn.Type.Results != nil && len(fn.Type.Results.List) > 0 {
-					continue
-				}
-				add(viewInfo{Kind: "func", Name: fn.Name.Name, UsesContext: usesCtx})
-			}
+			add(v)
 		}
 	}
 	return out
@@ -112,7 +104,13 @@ type crossView struct {
 // app type, which the entry cannot construct for other packages. The self
 // package is skipped (allViews already covered it).
 func collectCrossViews(root, modPath, selfDir string) []crossView {
-	return collectCrossViewsOverlay(root, modPath, selfDir, nil)
+	return crossViews(root, modPath, selfDir, nil, nil)
+}
+
+// collectCrossViewsSnapshot is collectCrossViews answered from a snapshot
+// the round already took: the module's files come from it, not from disk.
+func collectCrossViewsSnapshot(root, modPath, selfDir string, snap map[string][]byte) []crossView {
+	return crossViews(root, modPath, selfDir, nil, snap)
 }
 
 // collectCrossViewsOverlay is collectCrossViews with unsaved buffer text
@@ -120,14 +118,15 @@ func collectCrossViews(root, modPath, selfDir string) []crossView {
 // new exported view must enter the entry's registry, not just its compiled
 // package).
 func collectCrossViewsOverlay(root, modPath, selfDir string, override map[string][]byte) []crossView {
-	read := func(path string) ([]byte, error) {
-		if b, ok := override[filepath.Clean(path)]; ok {
-			return b, nil
-		}
-		return os.ReadFile(path)
-	}
-	var out []crossView
-	seenPkg := map[string]bool{}
+	return crossViews(root, modPath, selfDir, override, nil)
+}
+
+// crossViews scans the module for packages with view functions. The
+// directories are listed first and then read in parallel; the alias
+// assignment stays sequential in walk order, so a sanitised-name collision
+// always resolves to the same package.
+func crossViews(root, modPath, selfDir string, override, snap map[string][]byte) []crossView {
+	var dirs []string
 	filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || !d.IsDir() {
 			return nil
@@ -142,62 +141,57 @@ func collectCrossViewsOverlay(root, modPath, selfDir string, override map[string
 				return filepath.SkipDir
 			}
 		}
-		if filepath.Clean(path) == filepath.Clean(selfDir) || !importsMygoUIOverlay(path, override) {
+		if filepath.Clean(path) == filepath.Clean(selfDir) {
 			return nil
 		}
-		files, err := packageFilesOverlay(path, override)
-		if err != nil || len(files) == 0 {
-			return nil
-		}
-		fset := token.NewFileSet()
-		var pkgName string
-		var funcs []string
-		for _, f := range files {
-			src, rerr := read(f)
-			if rerr != nil {
-				continue
+		dirs = append(dirs, path)
+		return nil
+	})
+	type found struct {
+		dir   string
+		funcs []string
+	}
+	results := make([]found, len(dirs))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	for i, dir := range dirs {
+		wg.Add(1)
+		go func(i int, dir string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			// One read per file answers everything view discovery asks of a
+			// directory: build tags, the ui import, and (from the cache) the
+			// parsed trees with their view functions.
+			files, facts, srcs, anyUI, derr := dirSourcesSnap(dir, override, snap)
+			if derr != nil || !anyUI || len(files) == 0 {
+				return
 			}
-			af, ferr := parser.ParseFile(fset, f, src, parser.SkipObjectResolution)
-			if ferr != nil {
-				continue
-			}
-			if pkgName == "" {
-				pkgName = af.Name.Name
-			}
-			for _, decl := range af.Decls {
-				fn, ok := decl.(*ast.FuncDecl)
-				if !ok || fn.Name == nil || !fn.Name.IsExported() || fn.Body == nil || fn.Recv != nil {
+			var funcs []string
+			for i, f := range files {
+				af, views := facts[i].viewTree(f, srcs[i])
+				if af == nil {
 					continue
 				}
-				usesCtx, arity := viewParams(fn.Type.Params)
-				if arity > 1 {
-					continue
-				}
-				// A view function either takes *ui.Context (renders and
-				// returns nothing) or is a builder: func(c *ui.Context)
-				// ui.Element — it RETURNS the element it built. Both shapes
-				// are switchable; what must be rejected is anything else
-				// (func() error is the app's start-up function, and calling
-				// it as a view would run the whole application).
-				takesCtx := usesCtx && arity == 1
-				if takesCtx {
-					funcs = append(funcs, fn.Name.Name)
-					continue
-				}
-				if arity == 0 && fn.Type.Results != nil && len(fn.Type.Results.List) == 0 && buildsUI(fn) {
-					funcs = append(funcs, fn.Name.Name)
-				}
+				funcs = append(funcs, views...)
 			}
-		}
+			results[i] = found{dir: dir, funcs: funcs}
+		}(i, dir)
+	}
+	wg.Wait()
+	var out []crossView
+	seenPkg := map[string]bool{}
+	for _, res := range results {
+		funcs := res.funcs
 		if len(funcs) == 0 {
-			return nil
+			continue
 		}
-		alias := pathIdent(path)
+		alias := pathIdent(res.dir)
 		if seenPkg[alias] {
 			// Sanitising can collide (foo-bar and foo_bar both become
 			// foo_bar). Keep both packages with a stable hash suffix instead
 			// of silently dropping one package's views.
-			sum := sha1.Sum([]byte(filepath.ToSlash(path)))
+			sum := sha1.Sum([]byte(filepath.ToSlash(res.dir)))
 			alias = fmt.Sprintf("%s_%x", alias, sum[:3])
 			for seenPkg[alias] {
 				alias += "_"
@@ -209,13 +203,12 @@ func collectCrossViewsOverlay(root, modPath, selfDir string, override map[string
 				Alias:   alias,
 				Name:    alias + "." + fn,
 				Func:    fn,
-				Dir:     path,
+				Dir:     res.dir,
 				Ident:   alias + "." + fn,
 				modPath: modPath,
 			})
 		}
-		return nil
-	})
+	}
 	return out
 }
 
@@ -246,6 +239,17 @@ func pathIdent(dir string) string {
 	if name == "" || name == "_" || token.Lookup(name).IsKeyword() {
 		name = "pkg"
 	}
+	// Names the generated entry already imports/declares must not be reused
+	// as a cross-package alias.
+	switch {
+	case name == "runtime" || name == "host" || name == "view" || name == "main" ||
+		name == "app" || name == "previewMain":
+		name += "_pkg"
+	// A package named string/int/error/... would shadow a predeclared
+	// identifier used by the generated entry (`map[string]any`, etc.).
+	case types.Universe.Lookup(name) != nil:
+		name += "_pkg"
+	}
 	return name
 }
 
@@ -261,6 +265,31 @@ func (v viewInfo) String() string {
 type parsedFile struct {
 	file *ast.File
 	name string
+}
+
+// refreshParsed parses the package's current files (or an in-memory overlay
+// of them) for the view registry. The startup-only p.parsed list made adding
+// a view invisible and deleting one a permanent compile error.
+func (p *project) refreshParsed(override map[string][]byte) []parsedFile {
+	return p.refreshParsedSnap(override, nil)
+}
+
+// refreshParsedSnap is refreshParsed with the package's files read from a
+// snapshot the round already took.
+func (p *project) refreshParsedSnap(override, snap map[string][]byte) []parsedFile {
+	files, facts, srcs, _, err := dirSourcesSnap(p.pkgDir, override, snap)
+	if err != nil {
+		return nil
+	}
+	var parsed []parsedFile
+	for i, f := range files {
+		af, _ := facts[i].viewTree(f, srcs[i])
+		if af == nil || af.Name.Name != p.pkgName {
+			continue
+		}
+		parsed = append(parsed, parsedFile{file: af, name: f})
+	}
+	return parsed
 }
 
 // moduleOf walks up from dir to the nearest go.mod and parses its module path.
@@ -346,52 +375,32 @@ func analyze(dir, modPath string) (*project, error) {
 			if !ok || fn.Name == nil || !fn.Name.IsExported() || fn.Body == nil {
 				continue
 			}
-			usesCtx, arity := viewParams(fn.Type.Params)
-			if arity > 1 {
-				continue // a view takes no arguments, or exactly a *ui.Context
+			v, valid := viewInfoFor(pf.file, fn)
+			if !valid {
+				continue
 			}
 			if fn.Recv != nil && len(fn.Recv.List) > 0 {
-				recv := typeName(fn.Recv.List[0].Type)
 				score := 0
-				if fn.Name.Name == "View" {
+				if v.Name == "View" {
 					score += 20
 				}
-				if usesCtx {
+				if v.UsesContext {
 					score += 5
 				}
-				// A method that returns anything is an action, not a view:
-				// (*T).Run() error is the app's start-up function, and calling
-				// it as a view would run the whole application.
-				if fn.Type.Results != nil && len(fn.Type.Results.List) > 0 {
-					score = 0
-				}
 				if score > 0 {
-					cands = append(cands, candidate{
-						v:     viewInfo{Kind: "method", Name: fn.Name.Name, Recv: recv, UsesContext: usesCtx},
-						score: score,
-					})
+					cands = append(cands, candidate{v: v, score: score})
 				}
 				continue
 			}
-			if usesCtx {
-				cands = append(cands, candidate{
-					v:     viewInfo{Kind: "func", Name: fn.Name.Name, UsesContext: true},
-					score: 20,
-				})
+			if v.UsesContext {
+				cands = append(cands, candidate{v: v, score: 20})
 				continue
 			}
-			if arity == 0 && buildsUI(fn) {
-				// Same rule for plain functions: Run() error opens the window
-				// and blocks on the app loop; it must never be the view.
-				if fn.Type.Results != nil && len(fn.Type.Results.List) > 0 {
-					continue
-				}
-				score := 5
-				if strings.HasSuffix(fn.Name.Name, "View") || fn.Name.Name == "App" {
-					score += 10
-				}
-				cands = append(cands, candidate{v: viewInfo{Kind: "func", Name: fn.Name.Name}, score: score})
+			score := 5
+			if strings.HasSuffix(fn.Name.Name, "View") || fn.Name.Name == "App" {
+				score += 10
 			}
+			cands = append(cands, candidate{v: v, score: score})
 		}
 	}
 	if len(cands) == 0 {
@@ -425,14 +434,14 @@ func nearMissHint(parsedFiles []parsedFile, dir string) string {
 			// func Run() error { ... mygo.App.WhenReady ... NewWindow }: the
 			// view is assembled inside; the tool cannot call Run as a view.
 			if fn.Recv == nil && fn.Name.IsExported() && fn.Type.Results != nil &&
-				len(fn.Type.Results.List) > 0 && buildsUI(fn) {
+				len(fn.Type.Results.List) > 0 && buildsUIInFile(pf.file, fn) {
 				appRuns = append(appRuns, fn.Name.Name+"()")
 				continue
 			}
 			// (*T).view(c *ui.Context): a private method with the right
 			// signature — the view exists but the type is not reachable.
 			if fn.Recv != nil && len(fn.Recv.List) > 0 && fn.Name.Name == "view" {
-				if usesCtx, _ := viewParams(fn.Type.Params); usesCtx {
+				if usesCtx, _ := viewParamsInFile(pf.file, fn.Type.Params); usesCtx {
 					recv := typeName(fn.Recv.List[0].Type)
 					privateViews = append(privateViews, "("+recv+").view")
 				}
@@ -451,8 +460,45 @@ func nearMissHint(parsedFiles []parsedFile, dir string) string {
 	return base
 }
 
-// viewParams reports whether a view takes *ui.Context and its arity.
+// uiImportAliases returns the local names under which this file imports
+// mygo's ui package. Anything whose path ends in /ui is treated as the UI
+// package; the standard unaliased name is the fallback for synthetic sources.
+func uiImportAliases(file *ast.File) map[string]bool {
+	out := map[string]bool{}
+	if file != nil {
+		for _, imp := range file.Imports {
+			p, err := strconv.Unquote(imp.Path.Value)
+			if err != nil || path.Base(p) != "ui" {
+				continue
+			}
+			name := "ui"
+			if imp.Name != nil {
+				if imp.Name.Name == "_" || imp.Name.Name == "." {
+					continue
+				}
+				name = imp.Name.Name
+			}
+			out[name] = true
+		}
+	}
+	if len(out) == 0 {
+		out["ui"] = true
+	}
+	return out
+}
+
+// viewParams reports whether a view takes *ui.Context and its arity. Kept as
+// the synthetic-source wrapper for tests/hints; real files use
+// viewParamsInFile so an import alias is recognised.
 func viewParams(params *ast.FieldList) (usesCtx bool, arity int) {
+	return viewParamsFor(params, map[string]bool{"ui": true})
+}
+
+func viewParamsInFile(file *ast.File, params *ast.FieldList) (usesCtx bool, arity int) {
+	return viewParamsFor(params, uiImportAliases(file))
+}
+
+func viewParamsFor(params *ast.FieldList, aliases map[string]bool) (usesCtx bool, arity int) {
 	if params == nil {
 		return false, 0
 	}
@@ -464,15 +510,105 @@ func viewParams(params *ast.FieldList) (usesCtx bool, arity int) {
 		arity += n
 		if star, ok := f.Type.(*ast.StarExpr); ok {
 			if sel, ok := star.X.(*ast.SelectorExpr); ok && sel.Sel.Name == "Context" && arity == 1 {
-				usesCtx = true
+				if id, ok := sel.X.(*ast.Ident); ok && aliases[id.Name] {
+					usesCtx = true
+				}
 			}
 		}
 	}
 	return usesCtx, arity
 }
 
+// viewInfoFor is the single view-signature decision used by root discovery,
+// the named-view registry, cross-package discovery and -list. The supported
+// shapes are the Tester's: func(*ui.Context[)], func(*ui.Context) ui.Element,
+// func(), and func() ui.Element. Methods must be named View.
+func viewInfoFor(file *ast.File, fn *ast.FuncDecl) (viewInfo, bool) {
+	if fn == nil || fn.Name == nil || !fn.Name.IsExported() || fn.Body == nil {
+		return viewInfo{}, false
+	}
+	aliases := uiImportAliases(file)
+	usesCtx, arity := viewParamsInFile(file, fn.Type.Params)
+	if arity > 1 || (arity == 1 && !usesCtx) {
+		return viewInfo{}, false
+	}
+	if _, ok := viewResultFor(fn.Type.Results, aliases); !ok {
+		return viewInfo{}, false
+	}
+	if fn.Recv != nil && len(fn.Recv.List) > 0 {
+		if fn.Name.Name != "View" {
+			return viewInfo{}, false
+		}
+		recv := typeName(fn.Recv.List[0].Type)
+		if recv == "" || recv == "_" {
+			return viewInfo{}, false
+		}
+		return viewInfo{Kind: "method", Name: fn.Name.Name, Recv: recv, UsesContext: usesCtx}, true
+	}
+	// A zero-arg function with no direct UI construction is an arbitrary
+	// action (Reset/Close). Requiring ui construction keeps those out of the
+	// switchable view set.
+	if arity == 0 && !buildsUIInFile(file, fn) {
+		return viewInfo{}, false
+	}
+	return viewInfo{Kind: "func", Name: fn.Name.Name, UsesContext: usesCtx}, true
+}
+
+// viewResultFor accepts no result or exactly one ui.Element result.
+func viewResultFor(results *ast.FieldList, aliases map[string]bool) (isElement bool, ok bool) {
+	if results == nil || len(results.List) == 0 {
+		return false, true
+	}
+	n := 0
+	for _, f := range results.List {
+		if len(f.Names) == 0 {
+			n++
+		} else {
+			n += len(f.Names)
+		}
+	}
+	if n != 1 || len(results.List) != 1 {
+		return false, false
+	}
+	sel, ok := results.List[0].Type.(*ast.SelectorExpr)
+	if ok && sel.Sel.Name == "Element" {
+		if id, ok := sel.X.(*ast.Ident); ok && aliases[id.Name] {
+			return true, true
+		}
+	}
+	return false, false
+}
+
 // buildsUI reports whether fn's body builds ui.* elements.
 func buildsUI(fn *ast.FuncDecl) bool {
+	return buildsUIInFile(nil, fn)
+}
+
+func buildsUIInFile(file *ast.File, fn *ast.FuncDecl) bool {
+	aliases := map[string]bool{"ui": true, "ant": true, "s": true}
+	if file != nil {
+		aliases = map[string]bool{}
+		for _, imp := range file.Imports {
+			p, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				continue
+			}
+			switch path.Base(p) {
+			case "ui", "ant", "style":
+				name := path.Base(p)
+				if imp.Name != nil {
+					if imp.Name.Name == "_" || imp.Name.Name == "." {
+						continue
+					}
+					name = imp.Name.Name
+				}
+				aliases[name] = true
+			}
+		}
+		if len(aliases) == 0 {
+			aliases = map[string]bool{"ui": true, "ant": true, "s": true}
+		}
+	}
 	found := false
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		if found {
@@ -483,8 +619,7 @@ func buildsUI(fn *ast.FuncDecl) bool {
 			return true
 		}
 		if id, ok := sel.X.(*ast.Ident); ok {
-			switch id.Name {
-			case "ui", "ant", "s":
+			if aliases[id.Name] {
 				found = true
 				return false
 			}
@@ -527,6 +662,9 @@ func findCtor(files []parsedFile, recv string) string {
 			if !fn.Name.IsExported() {
 				continue
 			}
+			if fn.Type.Params != nil && len(fn.Type.Params.List) > 0 {
+				continue // calling a constructor with required args cannot be generated
+			}
 			if strings.HasPrefix(fn.Name.Name, "New") {
 				return fn.Name.Name
 			}
@@ -545,22 +683,59 @@ func packageFiles(dir string) ([]string, error) {
 }
 
 func packageFilesOverlay(dir string, override map[string][]byte) ([]string, error) {
+	paths, _, _, _, err := dirSources(dir, override)
+	return paths, err
+}
+
+// readSource yields a file as discovery sees it: an unsaved buffer, then a
+// snapshot the round took, then the disk.
+func readSource(path string, override, snap map[string][]byte) ([]byte, error) {
+	if override != nil {
+		if b, ok := override[filepath.Clean(path)]; ok {
+			return b, nil
+		}
+	}
+	if snap != nil {
+		if b, ok := snap[path]; ok {
+			return b, nil
+		}
+	}
+	return os.ReadFile(path)
+}
+
+// dirSources lists a directory's buildable Go files with their bytes and
+// facts, each file read once: the build-tag decision, the ui import and
+// (from the cache) the parsed tree all come out of that one read.
+func dirSources(dir string, override map[string][]byte) (paths []string, facts []*fileFacts, srcs [][]byte, anyUI bool, err error) {
+	return dirSourcesSnap(dir, override, nil)
+}
+
+func dirSourcesSnap(dir string, override, snap map[string][]byte) (paths []string, facts []*fileFacts, srcs [][]byte, anyUI bool, err error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, false, err
 	}
-	var out []string
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
 			continue
 		}
 		full := filepath.Join(dir, e.Name())
-		if skippedByTagOverlay(full, override) {
+		b, rerr := readSource(full, override, snap)
+		if rerr != nil {
 			continue
 		}
-		out = append(out, full)
+		f := factsFor(full, b)
+		if !f.tagged {
+			continue
+		}
+		paths = append(paths, full)
+		facts = append(facts, f)
+		srcs = append(srcs, b)
+		if f.ui {
+			anyUI = true
+		}
 	}
-	return out, nil
+	return paths, facts, srcs, anyUI, nil
 }
 
 // skippedByTag drops files whose build constraints clearly exclude this host
@@ -570,29 +745,24 @@ func skippedByTag(path string) bool {
 }
 
 func skippedByTagOverlay(path string, override map[string][]byte) bool {
-	b, err := func() ([]byte, error) {
-		if b, ok := override[filepath.Clean(path)]; ok {
-			return b, nil
+	ctx := build.Default
+	if override != nil {
+		ctx.OpenFile = func(p string) (io.ReadCloser, error) {
+			clean := filepath.Clean(p)
+			if b, ok := override[clean]; ok {
+				return io.NopCloser(bytes.NewReader(b)), nil
+			}
+			if b, ok := override[path]; ok && filepath.Clean(path) == clean {
+				return io.NopCloser(bytes.NewReader(b)), nil
+			}
+			return os.Open(p)
 		}
-		return os.ReadFile(path)
-	}()
+	}
+	ok, err := ctx.MatchFile(filepath.Dir(path), filepath.Base(path))
 	if err != nil {
 		return true
 	}
-	text := string(b)
-	if i := strings.Index(text, "\npackage "); i >= 0 {
-		text = text[:i]
-	}
-	for _, line := range strings.Split(text, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "//go:build") {
-			expr := strings.TrimSpace(strings.TrimPrefix(line, "//go:build"))
-			if strings.Contains(expr, "wasm") || strings.Contains(expr, "ignore") {
-				return true
-			}
-		}
-	}
-	return false
+	return !ok
 }
 
 // findProject resolves the package to preview: an explicit -pkg, else the
@@ -669,24 +839,79 @@ func importsMygoUI(dir string) bool {
 }
 
 func importsMygoUIOverlay(dir string, override map[string][]byte) bool {
-	files, err := packageFilesOverlay(dir, override)
-	if err != nil {
-		return false
+	_, _, _, any, err := dirSources(dir, override)
+	return err == nil && any
+}
+
+// fileFacts is what view discovery keeps asking about one source file:
+// whether it imports mygo's ui package, whether a build tag excludes it
+// here and, once wanted, its parsed tree with the exported no-argument view
+// functions it declares.
+type fileFacts struct {
+	ui     bool
+	tagged bool
+	mu     sync.Mutex
+	loaded bool
+	tree   *ast.File
+	views  []string
+}
+
+// fileFactsCache keys facts by path and content. A save re-reads the module's
+// files (their bytes must be hashed to know them) but only the changed
+// file is parsed again: a round's view discovery costs reads, not parses.
+var fileFactsCache = struct {
+	mu    sync.Mutex
+	byKey map[string]*fileFacts
+}{byKey: map[string]*fileFacts{}}
+
+func factsFor(path string, src []byte) *fileFacts {
+	sum := sha1.Sum(src)
+	key := path + "\x00" + hex.EncodeToString(sum[:])
+	fileFactsCache.mu.Lock()
+	if f, ok := fileFactsCache.byKey[key]; ok {
+		fileFactsCache.mu.Unlock()
+		return f
 	}
-	for _, f := range files {
-		var b []byte
-		var err error
-		if ob, ok := override[filepath.Clean(f)]; ok {
-			b = ob
-		} else {
-			b, err = os.ReadFile(f)
+	if len(fileFactsCache.byKey) > 20000 {
+		// Every content version of every edited file leaves an entry; the
+		// bound keeps a long session from growing without end.
+		fileFactsCache.byKey = map[string]*fileFacts{}
+	}
+	fileFactsCache.mu.Unlock()
+	f := &fileFacts{ui: strings.Contains(string(src), `"github.com/egoist/mygo/ui"`)}
+	// The tag check reads the file through a one-entry overlay of its bytes.
+	f.tagged = !skippedByTagOverlay(path, map[string][]byte{filepath.Clean(path): src})
+	fileFactsCache.mu.Lock()
+	fileFactsCache.byKey[key] = f
+	fileFactsCache.mu.Unlock()
+	return f
+}
+
+// viewTree parses the file once and lists its exported parameterless view
+// functions; src is the content the facts were made from (nil reads the
+// disk). A nil tree means the file does not parse.
+func (f *fileFacts) viewTree(path string, src []byte) (*ast.File, []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.loaded {
+		f.loaded = true
+		if src == nil {
+			src, _ = os.ReadFile(path)
 		}
-		if err != nil {
-			continue
-		}
-		if strings.Contains(string(b), `"github.com/egoist/mygo/ui"`) {
-			return true
+		af, err := parser.ParseFile(token.NewFileSet(), path, src, parser.SkipObjectResolution)
+		if err == nil {
+			f.tree = af
+			for _, decl := range af.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Recv != nil {
+					continue
+				}
+				v, ok := viewInfoFor(af, fn)
+				if ok && v.Kind == "func" {
+					f.views = append(f.views, v.Name)
+				}
+			}
 		}
 	}
-	return false
+	return f.tree, f.views
 }

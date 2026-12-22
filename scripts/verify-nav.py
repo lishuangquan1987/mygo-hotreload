@@ -6,12 +6,14 @@
 4. after the rebuild, assert the new host actually returned to the original
    view (via /api/stats), with the tool's navlog/replay log lines as diagnostics
 """
-import json, os, re, signal, subprocess, sys, time, urllib.parse, urllib.request
+import json, os, re, shutil, signal, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PROJECT = ROOT.parent / "mygo-antdesign"
-TOOL = ROOT / ".bin" / "mygo-preview.exe"
+SOURCE = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT.parent / "mygo-antdesign"
+TMP = Path(tempfile.gettempdir()) / "mygo-nav-verify"
+PROJECT = TMP
+TOOL = ROOT / ".bin" / ("mygo-preview.exe" if os.name == "nt" else "mygo-preview")
 DEMO = PROJECT / "samples" / "button" / "demo.go"
 SESSION = PROJECT / ".mygopreview" / "session.json"
 NAV = PROJECT / ".mygopreview" / "nav.json"
@@ -47,6 +49,9 @@ def kill_session():
             kill_pid(pid)
 
 def main():
+    if TMP.exists():
+        shutil.rmtree(TMP, ignore_errors=True)
+    shutil.copytree(SOURCE, PROJECT, ignore=shutil.ignore_patterns(".mygopreview", ".git", "node_modules"))
     LOG.write_text("", encoding="utf-8"); ERR.write_text("", encoding="utf-8")
     for f in (SESSION, NAV):
         Path(f).unlink(missing_ok=True)
@@ -75,7 +80,10 @@ def main():
                 urllib.request.urlopen(url + "/frame.png", timeout=2); break
             except Exception: time.sleep(0.3)
         # 1. navigate: the click lands in the host's nav log
-        r = api(url, "/api/click?text=" + urllib.parse.quote("Button"))
+        req = urllib.request.Request(url + "/api/click",
+                                     data=json.dumps({"text": "Button"}).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        r = json.loads(urllib.request.urlopen(req, timeout=60).read())
         print("click Button:", r)
         time.sleep(0.8)
         nav = api(url, "/api/navlog")
@@ -86,14 +94,14 @@ def main():
         # 2. structural edit: forces a recompile. (A changed string literal
         #    is now a design-value hot update and does NOT recompile, which
         #    would never exercise the nav-log hand-over this test checks.)
+        since = sum(1 for l in LOG.read_text("utf-8", errors="replace").splitlines()
+                    if "重建完成" in l)
         DEMO.write_bytes(orig.replace(a, b, 1))
         assert b in DEMO.read_bytes(), "edit did not land on disk"
         print("edit landed on disk; waiting for the rebuild")
         # Since-edit counter (like bench_reload): markers printed before the
         # edit (the cold build) must not count toward the rebuild, or an
         # earlier stray rebuild would satisfy the check instantly.
-        since = sum(1 for l in LOG.read_text("utf-8", errors="replace").splitlines()
-                    if "重建完成" in l)
         t2 = time.time()
         rebuilt = False
         lines = []
@@ -140,9 +148,8 @@ def main():
     finally:
         proc.kill(); proc.wait(timeout=10); time.sleep(0.8)
         kill_session()
-        # A failed assertion must not leave the probe in the target project:
-        # the next run would redeclare __navMemoryProbe and fail to compile.
-        DEMO.write_bytes(orig)
+        # The run edited only its private copy; the real project is untouched.
+        shutil.rmtree(TMP, ignore_errors=True)
 
 if __name__ == "__main__":
     main()

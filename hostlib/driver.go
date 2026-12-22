@@ -7,6 +7,7 @@ package hostlib
 import (
 	"fmt"
 	"image"
+	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -68,7 +69,8 @@ func (d *driver) Scroll(x, y, dx, dy float32) {
 	d.tt.Scroll(ui.Point{X: x, Y: y}, dx, dy)
 }
 
-func (d *driver) Type(text string) { d.tt.Type(text) }
+func (d *driver) Type(text string)               { d.tt.Type(text) }
+func (d *driver) Compose(text string, caret int) { d.tt.Compose(text, caret) }
 
 func (d *driver) KeyDown(mods []string, key string) bool {
 	k, ok := keyFor(key)
@@ -100,9 +102,60 @@ func (d *driver) TextInputActive() bool {
 	return active
 }
 
+// InputMethodAllowed is false for a focused text widget with NoInputMethod:
+// keys still go to the widget, but the hidden IME textarea must stay unfocused.
+func (d *driver) InputMethodAllowed() bool {
+	active, noInputMethod := d.tt.TextInputActive()
+	return active && !noInputMethod
+}
+
 func (d *driver) Find(text string) (rect, bool) {
 	r, ok := d.tt.Find(text)
 	return rect{X: r.X, Y: r.Y, W: r.W, H: r.H}, ok
+}
+
+// LabelAt returns the accessible label under a pointer, using one accessibility
+// snapshot. It is optional for the host (the v0 driver may not expose the same
+// data); iterating Find over every label on a Gallery-size page is far too slow
+// to run while holding the input lock for every real click.
+func (d *driver) LabelAt(x, y float32) string {
+	name, bestArea := "", float32(0)
+	for _, a := range d.tt.AccessAll() {
+		if a.Name == "" || a.Offscreen || a.Bounds.W <= 0 || a.Bounds.H <= 0 {
+			continue
+		}
+		b := a.Bounds
+		if x < b.X || x > b.X+b.W || y < b.Y || y > b.Y+b.H {
+			continue
+		}
+		area := b.W * b.H
+		if name == "" || area < bestArea {
+			name, bestArea = a.Name, area
+		}
+	}
+	if name == "" {
+		return ""
+	}
+	// AccessInfo.Name is the accessible name of the row/control and may join
+	// an icon label with the text ("按钮 Button"). The navigation log needs a
+	// label Find(text) accepts verbatim, so use the accessible name only to
+	// narrow the few raw labels that can be under this point.
+	best := ""
+	bestArea = 0
+	for _, label := range d.tt.Texts() {
+		if label == "" || !strings.Contains(name, label) {
+			continue
+		}
+		r, ok := d.tt.Find(label)
+		if !ok || r.W <= 0 || r.H <= 0 || x < r.X || x > r.X+r.W || y < r.Y || y > r.Y+r.H {
+			continue
+		}
+		area := r.W * r.H
+		if best == "" || area < bestArea {
+			best, bestArea = label, area
+		}
+	}
+	return best
 }
 
 func (d *driver) Texts() []string { return d.tt.Texts() }
@@ -151,34 +204,4 @@ func (d *driver) mods(names []string) ui.Modifiers {
 		}
 	}
 	return m
-}
-
-func keyFor(name string) (ui.Key, bool) {
-	if k, ok := namedKeys[name]; ok {
-		return k, true
-	}
-	if len(name) == 1 {
-		return ui.Key(name[0]), true
-	}
-	return 0, false
-}
-
-var namedKeys = map[string]ui.Key{
-	"Enter": ui.KeyEnter, "NumpadEnter": ui.KeyEnter,
-	"Escape": ui.KeyEscape, "Backspace": ui.KeyBackspace,
-	"Tab": ui.KeyTab, "Delete": ui.KeyDelete, "Insert": ui.KeyInsert,
-	"Home": ui.KeyHome, "End": ui.KeyEnd,
-	"PageUp": ui.KeyPageUp, "PageDown": ui.KeyPageDown,
-	"ArrowLeft": ui.KeyLeft, "ArrowRight": ui.KeyRight,
-	"ArrowUp": ui.KeyUp, "ArrowDown": ui.KeyDown,
-	"F1": ui.KeyF1, "F2": ui.KeyF2, "F3": ui.KeyF3, "F4": ui.KeyF4,
-	"F5": ui.KeyF5, "F6": ui.KeyF6, "F7": ui.KeyF7, "F8": ui.KeyF8,
-	"F9": ui.KeyF9, "F10": ui.KeyF10, "F11": ui.KeyF11, "F12": ui.KeyF12,
-	"Minus": ui.KeyMinus, "Equal": ui.KeyEqual,
-	"Comma": ui.KeyComma, "Period": ui.KeyPeriod, "Slash": ui.KeySlash,
-	"Semicolon": ui.KeySemicolon, "Quote": ui.KeyQuote,
-	"BracketLeft": ui.KeyBracketLeft, "BracketRight": ui.KeyBracketRight,
-	"Backslash": ui.KeyBackslash, "Backquote": ui.KeyBackquote,
-	"ContextMenu": ui.KeyContextMenu,
-	" ":           ui.KeySpace, "Spacebar": ui.KeySpace,
 }

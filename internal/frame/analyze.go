@@ -74,6 +74,10 @@ type analyzer struct {
 	// (a.page = ui.NewSignal(0) → key "a.page", init "0"): the state a
 	// view reads before any view code runs.
 	signals map[string]string
+	// pkgSignals holds only package-level `var x = ui.NewSignal(...)` vars,
+	// never struct-field aliases: a local variable called `size` must not
+	// collide with a field `size` some constructor wired.
+	pkgSignals map[string]string
 	// fieldSignals keys a constructor-wired field by its declared owner type,
 	// so ordinary fields with the same name are not mistaken for signals.
 	fieldSignals map[string]string
@@ -140,6 +144,9 @@ func Run(opts Options) (*Stats, error) {
 	if opts.Check {
 		if cerr := a.Check(); cerr != nil {
 			fmt.Fprintf(os.Stderr, "frame check: %v\n", cerr)
+			if err == nil {
+				err = cerr
+			}
 		}
 	}
 	return &a.st, err
@@ -156,6 +163,7 @@ func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
 //   - package-level `var clicks = ui.NewSignal(0)` → key "clicks"
 func (a *analyzer) discoverSignals() {
 	a.signals = map[string]string{}
+	a.pkgSignals = map[string]string{}
 	a.fieldSignals = map[string]string{}
 	record := func(key string, call *ast.CallExpr) {
 		init := "null"
@@ -188,7 +196,7 @@ func (a *analyzer) discoverSignals() {
 					if !ok {
 						return true
 					}
-					if !isUISignalNew(call) {
+					if !a.isUISignalCall(p, call) {
 						return true
 					}
 					record(recv.Name+"."+sel.Sel.Name, call)
@@ -223,11 +231,10 @@ func (a *analyzer) discoverSignals() {
 						}
 						key, _ := kv.Key.(*ast.Ident)
 						call, ok := kv.Value.(*ast.CallExpr)
-						if key == nil || !ok || !isUISignalNew(call) {
+						if key == nil || !ok || !a.isUISignalCall(p, call) {
 							continue
 						}
 						record(recv+"."+key.Name, call)
-						record(key.Name, call)
 						if p.TypesInfo != nil && p.TypesInfo.TypeOf(lit) != nil {
 							a.fieldSignals[fieldSignalKey(p.TypesInfo.TypeOf(lit), key.Name)] = a.signals[recv+"."+key.Name]
 						}
@@ -249,8 +256,11 @@ func (a *analyzer) discoverSignals() {
 						if i >= len(vs.Names) {
 							break
 						}
-						if call, ok := vsValue.(*ast.CallExpr); ok && isUISignalNew(call) {
+						if call, ok := vsValue.(*ast.CallExpr); ok && a.isUISignalCall(p, call) {
 							record(vs.Names[i].Name, call)
+							// Package-level names collide across packages; key the
+							// package-signal table by import path as well as name.
+							a.pkgSignals[p.PkgPath+"\x00"+vs.Names[i].Name] = a.signals[vs.Names[i].Name]
 						}
 					}
 				}
@@ -282,6 +292,21 @@ func isUISignalNew(call *ast.CallExpr) bool {
 	}
 	pkg, _ := csel.X.(*ast.Ident)
 	return pkg != nil && pkg.Name == "ui"
+}
+
+// isUISignalCall uses the resolved function's package path so an aliased
+// import (`import u ".../ui"; u.NewSignal(...)`) is recognised too.
+func (a *analyzer) isUISignalCall(p *packages.Package, call *ast.CallExpr) bool {
+	csel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || (csel.Sel.Name != "NewSignal" && csel.Sel.Name != "Signal") {
+		return false
+	}
+	if p != nil && p.TypesInfo != nil {
+		if fn, ok := p.TypesInfo.Uses[csel.Sel].(*types.Func); ok && fn.Pkg() != nil {
+			return fn.Pkg().Path() == a.uiPath
+		}
+	}
+	return isUISignalNew(call)
 }
 
 // staticInit evaluates a compile-time constant initializer and returns a JSON

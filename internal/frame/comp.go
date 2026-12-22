@@ -525,6 +525,27 @@ func itemSlice(a ast.Expr, sc *scope) (*ast.CompositeLit, bool) {
 }
 
 // applyOption maps an option constructor onto the node.
+func setDisabled(n *Node, on bool) {
+	if on {
+		n.Attr["disabled"] = ""
+		for _, c := range n.Classes {
+			if c == "is-disabled" {
+				return
+			}
+		}
+		n.Classes = append(n.Classes, "is-disabled")
+		return
+	}
+	delete(n.Attr, "disabled")
+	out := n.Classes[:0]
+	for _, c := range n.Classes {
+		if c != "is-disabled" {
+			out = append(out, c)
+		}
+	}
+	n.Classes = out
+}
+
 func applyOption(n *Node, call *ast.CallExpr, sc *scope, w *walker) {
 	sel, ok := call.Fun.(*ast.SelectorExpr)
 	if !ok {
@@ -565,8 +586,9 @@ func applyOption(n *Node, call *ast.CallExpr, sc *scope, w *walker) {
 	case name == "Block":
 		n.Classes = append(n.Classes, "is-block")
 	case name == "Disabled":
-		n.Attr["disabled"] = ""
-		n.Classes = append(n.Classes, "is-disabled")
+		if v, ok := arg(0); ok {
+			setDisabled(n, v != "false")
+		}
 	case name == "ReadOnly":
 		n.Attr["readonly"] = ""
 	case name == "Required" || name == "FormItemRequired":
@@ -583,6 +605,17 @@ func applyOption(n *Node, call *ast.CallExpr, sc *scope, w *walker) {
 	case name == "Placeholder":
 		if v, ok := arg(0); ok {
 			n.Attr["placeholder"] = v
+		}
+	case name == "NumberRange":
+		if v, ok := arg(0); ok {
+			n.Attr["data-min"] = v
+		}
+		if v, ok := arg(1); ok {
+			n.Attr["data-max"] = v
+		}
+	case name == "NumberStep":
+		if v, ok := arg(0); ok {
+			n.Attr["data-step"] = v
 		}
 	case name == "Button" || name == "ButtonText": // ButtonText(text)
 		if v, ok := arg(0); ok && n.Text == "" {

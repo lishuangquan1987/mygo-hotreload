@@ -15,10 +15,12 @@ package main
 // than to "nothing ever reloads".
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -38,6 +40,10 @@ type sourceWatcher struct {
 	changed chan string
 	roots   map[string]bool
 	closed  chan struct{}
+	// lastDebounce is how long the most recent burst was held before it was
+	// handed over: latency between the save and the rebuild, which the
+	// supervisor's round timing reports as its own phase.
+	lastDebounce atomic.Int64
 }
 
 // newSourceWatcher watches root. The returned channel receives the name of
@@ -60,6 +66,10 @@ func newSourceWatcher(root string, interval time.Duration) (*sourceWatcher, erro
 		closed:   make(chan struct{}),
 	}
 	w.addTree(root)
+	if !w.roots[filepath.Clean(root)] {
+		w.fsw.Close()
+		return nil, fmt.Errorf("watch %s: no directory watch could be registered", root)
+	}
 	go w.loop()
 	return w, nil
 }
@@ -73,6 +83,11 @@ func (w *sourceWatcher) Close() {
 	}
 }
 
+// debounce reports how long the last change burst was held before delivery.
+func (w *sourceWatcher) debounce() time.Duration {
+	return time.Duration(w.lastDebounce.Load())
+}
+
 // addTree registers every directory under root. Directories created later are
 // picked up from their Create event, so a brand-new package starts rebuilding.
 func (w *sourceWatcher) addTree(root string) {
@@ -84,7 +99,7 @@ func (w *sourceWatcher) addTree(root string) {
 			return filepath.SkipDir
 		}
 		if err := w.fsw.Add(p); err == nil {
-			w.roots[p] = true
+			w.roots[filepath.Clean(p)] = true
 		}
 		return nil
 	})
@@ -166,7 +181,9 @@ func (w *sourceWatcher) loop() {
 			if ev.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename|fsnotify.Remove) == 0 {
 				continue
 			}
-			if !strings.HasSuffix(ev.Name, ".go") {
+			base := filepath.Base(ev.Name)
+			if !strings.HasSuffix(base, ".go") || strings.HasSuffix(base, "_test.go") ||
+				strings.HasPrefix(base, "_") {
 				continue
 			}
 			if pending == "" {
@@ -177,6 +194,9 @@ func (w *sourceWatcher) loop() {
 
 		case <-timerC:
 			timerC = nil
+			if pending != "" {
+				w.lastDebounce.Store(int64(time.Since(burstAt)))
+			}
 			if pending == "" {
 				continue
 			}

@@ -8,7 +8,7 @@ package hostlib
 // Apps can opt out of that loss by implementing SaveState/LoadState, but most
 // do not, and most of the loss is just "which page am I on".
 //
-// So the host keeps a log of the labels it navigated by. /api/click?text=X is
+// So the host keeps a log of the labels it navigated by. POST /api/click is
 // the coordinate-free navigation channel (the page walker, tests and the
 // browser's own sidebar clicks land there); every successful click appends to
 // the log, capped at a small number of recent entries. After a rebuild the
@@ -77,10 +77,10 @@ func (hp *host) replayNav(labels []string) int {
 	applied := 0
 	for _, label := range labels {
 		// Replay clicks try the driver first: the label is usually reachable
-		// right now, and going around clickText keeps the replay from being
-		// re-recorded into the log the next rebuild will fetch.
+		// right now.
 		if err := hp.tt.ClickLabel(label); err == nil {
 			applied++
+			hp.recordNavLocked(label)
 			continue
 		}
 		// clickTextLocked, not clickText: the caller holds the lock, and
@@ -89,6 +89,7 @@ func (hp *host) replayNav(labels []string) int {
 			continue // renamed or unreachable: skip, keep the rest
 		}
 		applied++
+		hp.recordNavLocked(label)
 	}
 	hp.resetFrame()
 	return applied
