@@ -214,6 +214,73 @@ go run ./cmd/mygo-frame -project ..\mygo-antdesign -check
 
 ---
 
+## 三点六、VS Code 扩展：打包并安装到本机
+
+扩展在 `vscode-ext/`，是一层没有任何第三方依赖的 CommonJS 壳；真正干活的是 `mygo-preview` 工具，它的二进制随扩展一起打进 `.vsix`。所以**装扩展的人不需要为了装扩展去装 Go**：扩展第一次使用时把工具释放到 `%LOCALAPPDATA%\mygo-preview\bin\` 再运行（第一次预览某个项目时要编译那个项目，这一步用的是本机的 Go）。
+
+### 1. 准备
+
+- Go：编译随包的工具
+- Node.js **22 或更高**：运行打包工具 `@vscode/vsce`（它当前要求 Node ≥ 22），不需要全局安装
+- VS Code，并且 `code` 命令可用。终端里执行 `code --version` 没有反应时，在 VS Code 的命令面板里执行 *Shell Command: Install 'code' command in PATH*
+
+### 2. 打包
+
+在仓库根目录：
+
+```powershell
+# 1) 编译随包的工具。文件名必须是 mygo-preview-<GOOS>_<GOARCH>，Windows 上再加 .exe，
+#    扩展按这个规则查找（见 vscode-ext/extension.js 的 goPlatform()）
+go build -o vscode-ext/bin/mygo-preview-windows_amd64.exe ./cmd/mygo-preview
+
+# 2) 打成 .vsix（第一次运行会自动下载 @vscode/vsce）
+npm run package --prefix vscode-ext
+# → vscode-ext\mygo-preview-0.3.1.vsix（约 12 MB，里面是 22 MB 的工具二进制）
+```
+
+- 版本号来自 `vscode-ext/package.json` 的 `version`，也是 `.vsix` 文件名的一部分。发新版先改它：扩展把工具安装为 `mygo-preview-<版本>.exe`，旧版本的预览还在运行时，新版本不会因为文件被占用而覆盖失败。
+- macOS / Linux 把第 1 步的输出名换成 `mygo-preview-darwin_arm64`、`mygo-preview-darwin_amd64`、`mygo-preview-linux_amd64` 等（不带 `.exe`），必要时先设置 `$env:GOOS`、`$env:GOARCH`。仓库里提交的只有 `windows_amd64` 这一份。
+- `.vsix` 不入库（`.gitignore` 已忽略 `vscode-ext/*.vsix`）。
+
+### 3. 安装到本机 VS Code
+
+任选一种：
+
+```powershell
+# 方式一：命令行
+code --install-extension vscode-ext\mygo-preview-0.3.1.vsix
+```
+
+方式二：在 VS Code 的扩展面板点右上角的 `⋯` → *从 VSIX 安装…*（*Install from VSIX…*），选中 `vscode-ext\mygo-preview-0.3.1.vsix`。
+
+装完后执行一次 *Developer: Reload Window*（或重启 VS Code）。确认已装上：
+
+```powershell
+code --list-extensions --show-versions
+# → mygo.mygo-preview@0.3.1
+```
+
+### 4. 使用
+
+打开一个 mygo 项目（文件夹里有 `go.mod` 且依赖 mygo）：
+
+- 预览默认自动启动（`mygoPreview.autoStart`），面板停靠在编辑器旁边；工具第一次使用时才从扩展里释放出来
+- `alt+shift+p` 启动或显示预览，`alt+p` 预览光标所在的视图；每个视图函数上方还有一个 `Preview`（眼睛图标）按钮
+- 需要调整时改设置：`mygoPreview.addr`（地址）、`mygoPreview.autoFollowCursor`、`mygoPreview.autoStart`、`mygoPreview.prebuildUnsaved`，或用 `mygoPreview.toolPath` 指向你自己编译的工具
+
+升级：改版本号 → 重新打包 → 再执行一次安装命令（覆盖安装，设置保留）。卸载：`code --uninstall-extension mygo.mygo-preview`。
+
+### 5. 常见问题
+
+| 现象 | 处理 |
+|---|---|
+启动预览时提示 *the extension package is missing its bundled tool* | `.vsix` 里没有当前平台对应的 `bin\mygo-preview-<GOOS>_<GOARCH>`：先做第 2 步的第 1 条再打包；或设置 `mygoPreview.toolPath` 指向一个已有的工具 |
+面板空白，或状态栏一直显示 `mygo: building…` / `mygo: offline` | 看 *输出* 面板的 `mygo preview` 通道，以及 `%TEMP%\mygo-preview-ext.log`；编译错误会显示在状态栏（`mygo: build error`）和预览页面顶部的横幅里 |
+`npm run package` 报 Node 版本不够 | `@vscode/vsce` 要求 Node.js ≥ 22，`node -v` 确认后升级 Node |
+想在别的机器上离线安装 | 把 `.vsix` 文件拷过去，用同样的安装命令即可；它不联网、不需要 Go |
+
+---
+
 ## 四、验收（改代码前先跑，改完再跑）
 
 ```powershell

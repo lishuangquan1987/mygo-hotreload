@@ -62,3 +62,44 @@ toolchain, same as building the project by hand).
 The bundled binary currently targets Windows x86-64 (`windows_amd64`); other
 platforms need their own `mygo-preview-<GOOS>_<GOARCH>` build via
 `mygoPreview.toolPath` (or an unpacked source build).
+
+## Packaging and installing locally (development)
+
+The extension has no build step and no runtime dependencies: `extension.js` is
+plain CommonJS, so a `vsce package` produces a `.vsix` that installs offline.
+Only the bundled tool binary has to be built first.
+
+From the repository root:
+
+```powershell
+# 1) build the tool. The file name must be mygo-preview-<GOOS>_<GOARCH>
+#    (+ .exe on Windows) - extension.js's goPlatform() looks for exactly that.
+go build -o vscode-ext/bin/mygo-preview-windows_amd64.exe ./cmd/mygo-preview
+
+# 2) package. The first run downloads @vscode/vsce (it needs Node.js 22+).
+npm run package --prefix vscode-ext
+# -> vscode-ext\mygo-preview-0.3.1.vsix (~12 MB: the 22 MB tool binary compresses)
+
+# 3) install into your VS Code, then reload the window
+code --install-extension vscode-ext\mygo-preview-0.3.1.vsix
+# in VS Code: "Developer: Reload Window"
+
+# 4) verify
+code --list-extensions --show-versions
+# -> mygo.mygo-preview@0.3.1
+```
+
+The VS Code UI does the same thing: in the Extensions view, `⋯` → *Install
+from VSIX…*, pick the file.
+
+The version comes from `package.json` and is part of the `.vsix` file name.
+Bump it before releasing: the extension installs the tool as
+`mygo-preview-<version>.exe`, so a preview still running from the previous
+version cannot hold a lock open (the file name is new). For another platform,
+build `mygo-preview-darwin_arm64`, `mygo-preview-darwin_amd64`,
+`mygo-preview-linux_amd64`, … (no `.exe`) with `GOOS`/`GOARCH` set; only
+`windows_amd64` is committed. `*.vsix` files are git-ignored.
+
+Upgrading is the same install command again (it replaces the extension and
+keeps settings); uninstall with
+`code --uninstall-extension mygo.mygo-preview`.

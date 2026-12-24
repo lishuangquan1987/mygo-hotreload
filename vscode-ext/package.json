@@ -5,6 +5,10 @@
   "version": "0.3.1",
   "publisher": "mygo",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lishuangquan1987/mygo-hotreload.git"
+  },
   "engines": {
     "vscode": "^1.80.0"
   },
@@ -83,6 +87,6 @@
     }
   },
   "scripts": {
-    "package": "vsce package"
+    "package": "npx --yes @vscode/vsce package"
   }
 }
